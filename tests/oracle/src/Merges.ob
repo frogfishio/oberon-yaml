@@ -1,0 +1,145 @@
+MODULE Merges;
+(* A document with merge keys, written in a random style from a model of it, and
+   what it means. The keys of the maps inside are one letter, a to h. *)
+IMPORT Text, M := Maker;
+
+TYPE
+  Map = RECORD n: INTEGER; key: ARRAY 8 OF CHAR; shown: ARRAY 8 OF STRING END;
+  Sources = RECORD n: INTEGER; map: ARRAY 3 OF Map END;
+  Written = RECORD flow, lines: STRING END;             (* In brackets, and in lines, or "" if there are none. *)
+  Name = RECORD name: STRING; what: Sources; list: BOOLEAN END;
+
+VAR
+  names: ARRAY 8 OF Name; nameCount, number: INTEGER; first: BOOLEAN;
+
+PROCEDURE Shown(m: Map): STRING;
+VAR s: STRING; i: INTEGER;
+BEGIN FOR i := 0 TO m.n - 1 DO IF i > 0 THEN s := s + "," END; s := s + STR(m.key[i]) + "=" + m.shown[i] END
+RETURN "{" + s + "}"
+END Shown;
+
+
+(* Two blanks before each line. A list has "- " before the first one. *)
+PROCEDURE Indented(lines: STRING; list: BOOLEAN): STRING;
+VAR s: STRING; i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(lines) - 1 DO
+    IF (i = 0) & list THEN s := "- " ELSIF (i = 0) OR (lines[i - 1] = "\n") THEN s := s + "  " END;
+    s := s + STR(lines[i])
+  END
+RETURN s
+END Indented;
+
+(* The number of a name for a map or for a list, or -1. *)
+PROCEDURE Known(VAR m: M.Maker; list: BOOLEAN): INTEGER;
+VAR i, n, found: INTEGER;
+BEGIN
+  n := 0; FOR i := 0 TO nameCount - 1 DO INC(n, ORD(names[i].list = list)) END; found := -1;
+  IF n > 0 THEN n := M.Below(m, n); FOR i := 0 TO nameCount - 1 DO IF names[i].list = list THEN IF n = 0 THEN found := i END; DEC(n) END END END
+RETURN found
+END Known;
+
+PROCEDURE Has(m: Map; key: CHAR): BOOLEAN;
+VAR i: INTEGER; has: BOOLEAN;
+BEGIN has := FALSE; FOR i := 0 TO m.n - 1 DO has := has OR (m.key[i] = key) END
+RETURN has
+END Has;
+
+PROCEDURE MakeMap(VAR m: M.Maker; depth: INTEGER; VAR w: Written; VAR map: Map);
+VAR texts: ARRAY 4 OF STRING; values: ARRAY 4 OF Written; inner: Map; from: Sources; count, i, k, at: INTEGER; key: CHAR; line: STRING;
+
+  PROCEDURE One(VAR w: Written; VAR map: Map);
+  VAR i: INTEGER;
+  BEGIN
+    i := Known(m, FALSE);
+    IF (i >= 0) & M.Chance(m, 75) THEN w.flow := "*" + names[i].name; w.lines := ""; map := names[i].what.map[0]
+    ELSE MakeMap(m, depth + 1, w, map) END
+  END One;
+
+  PROCEDURE Source(VAR w: Written);
+  VAR what, i: INTEGER; one: Written;
+  BEGIN
+    what := M.Below(m, 100); i := Known(m, TRUE);
+    IF what < 50 THEN from.n := 1; One(w, from.map[0])
+    ELSIF (what < 60) & (i >= 0) & ~first THEN w.flow := "*" + names[i].name; w.lines := ""; from := names[i].what
+    ELSE
+      from.n := M.Below(m, 4); w.flow := "["; w.lines := "";
+      FOR i := 0 TO from.n - 1 DO
+        One(one, from.map[i]); IF i > 0 THEN w.flow := w.flow + ", " END; w.flow := w.flow + one.flow;
+        IF one.lines = "" THEN one.lines := one.flow + "\n" END; w.lines := w.lines + Indented(one.lines, TRUE)
+      END;
+      w.flow := w.flow + "]"
+    END
+  END Source;
+
+BEGIN
+  map.n := 0; count := M.Below(m, 4);
+  FOR i := 0 TO count - 1 DO
+    REPEAT key := CHR(97 + M.Below(m, 8)) UNTIL ~Has(map, key);
+    IF (depth < 2) & M.Chance(m, 25) THEN MakeMap(m, depth + 1, values[i], inner); map.shown[map.n] := Shown(inner)
+    ELSE
+      INC(number); values[i].flow := Text.FromInt(number); values[i].lines := "";
+      map.shown[map.n] := values[i].flow + "~" + values[i].flow
+    END;
+    map.key[map.n] := key; INC(map.n); texts[i] := STR(key) + ":"
+  END;
+  IF M.Chance(m, 40 + 35 * ORD(depth = 0)) THEN
+    at := 0; IF ~first THEN at := M.Below(m, count + 1) END;
+    FOR i := count - 1 TO at BY -1 DO texts[i + 1] := texts[i]; values[i + 1] := values[i] END;
+    texts[at] := M.Pick(m, "<<:\u{a6}<<:\u{a6}<< :\u{a6}? <<\n:"); Source(values[at]); INC(count);
+    (* A key that is there already stays, and an earlier source comes first. *)
+    FOR i := 0 TO from.n - 1 DO
+      FOR k := 0 TO from.map[i].n - 1 DO
+        IF ~Has(map, from.map[i].key[k]) THEN
+          map.key[map.n] := from.map[i].key[k]; map.shown[map.n] := from.map[i].shown[k]; INC(map.n)
+        END
+      END
+    END
+  END;
+  w.flow := "{"; w.lines := "";
+  FOR i := 0 TO count - 1 DO
+    IF i > 0 THEN w.flow := w.flow + ", " END;
+    line := texts[i]; IF line = "? <<\n:" THEN line := "? << :" END; w.flow := w.flow + line + " " + values[i].flow;
+    IF (values[i].lines # "") & M.Chance(m, 80) THEN w.lines := w.lines + texts[i] + "\n" + Indented(values[i].lines, FALSE)
+    ELSE w.lines := w.lines + texts[i] + " " + values[i].flow + "\n" END
+  END;
+  w.flow := w.flow + "}"
+END MakeMap;
+
+(* leading: every << stands before the other keys, and none has an alias to a
+   list. YAML.load of Psych lets << replace the keys before it, which the merge type of YAML 1.1
+   does not, and does not follow such an alias, so only then can the two agree. *)
+PROCEDURE Next*(VAR m: M.Maker; leading: BOOLEAN; VAR text, shown: STRING);
+VAR i, k, last: INTEGER; key, name, value, all: STRING; w: Written; map: Map; list: Sources;
+
+  PROCEDURE Means(key: STRING);
+  BEGIN
+    IF all # "" THEN all := all + "," END;
+    all := all + key + "=" + shown
+  END Means;
+
+BEGIN
+  first := leading; nameCount := 0; number := 0; text := ""; last := 1 + M.Below(m, 5);
+  FOR i := 0 TO last DO
+    key := "m" + Text.FromInt(i);
+    IF M.Chance(m, 15) THEN
+      list.n := M.Below(m, 4); value := ""; shown := "";
+      FOR k := 0 TO list.n - 1 DO
+        MakeMap(m, 1, w, list.map[k]); IF k > 0 THEN value := value + ", "; shown := shown + "," END;
+        value := value + w.flow; shown := shown + Shown(list.map[k])
+      END;
+      shown := "[" + shown + "]"; text := text + key + ": &l" + Text.FromInt(i) + " [" + value + "]\n"; Means(key);
+      names[nameCount].name := "l" + Text.FromInt(i); names[nameCount].what := list; names[nameCount].list := TRUE; INC(nameCount)
+    ELSE
+      name := M.Pick(m, "x\u{a6}y\u{a6}z\u{a6}n") + ""; IF name = "n" THEN name := "x" + Text.FromInt(i) END;
+      (* Inside, the name means this very map. *)
+      FOR k := nameCount - 1 TO 0 BY -1 DO IF names[k].name = name THEN names[k] := names[nameCount - 1]; DEC(nameCount) END END;
+      MakeMap(m, 0, w, map); shown := Shown(map); Means(key);
+      IF (w.lines # "") & M.Chance(m, 70) THEN text := text + key + ": &" + name + "\n" + Indented(w.lines, FALSE) ELSE text := text + key + ": &" + name + " " + w.flow + "\n" END;
+      names[nameCount].name := name; names[nameCount].what.n := 1; names[nameCount].what.map[0] := map; names[nameCount].list := FALSE; INC(nameCount);
+      IF M.Chance(m, 30) THEN text := text + "c" + Text.FromInt(i) + ": *" + name + "\n"; Means("c" + Text.FromInt(i)) END
+    END
+  END;
+  shown := "{" + all + "}"
+END Next;
+END Merges.

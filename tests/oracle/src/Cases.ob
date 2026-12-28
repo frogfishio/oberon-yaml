@@ -1,0 +1,1346 @@
+MODULE Cases;
+(* 560 streams and what a reader made from the productions of YAML 1.2.2 said about
+   each, and 80 documents with merge keys and what a model of them said. That
+   reader was written in another language and compared with libyaml; its answers
+   were stored here in 2026. An answer has every key, kind, value and source, or is
+   "!" and the reasons that a refusal may have. *)
+
+TYPE Check* = PROCEDURE (text, want: STRING);
+
+PROCEDURE Cases0(Case, Merge: Check);
+BEGIN
+  Case("",
+       "");
+  Case("\n",
+       "");
+  Case("# c",
+       "");
+  Case("---",
+       "null~\"\"");
+  Case("---\n---",
+       "null~\"\"\u{1e}null~\"\"");
+  Case("...",
+       "");
+  Case("--- a\n--- b\n...\n# c\n",
+       "sa\u{1e}sb");
+  Case("--- |\n a\n--- >\n b\n",
+       "s\"a\\u000a\"\u{1e}s\"b\\u000a\"");
+  Case("%YAML 1.2\n---\na: 1\n...\n%TAG !e! tag:yaml.org,2002:\n---\n!e!str 1\n",
+       "{a=1~1}\u{1e}s1");
+  Case("[.inf, +.inf, -.INF, .nan, .NaN, 0.0, -0.0, 1e999, -1e999, 1e-999, 5e-324, 2.4703282292062327e-324]",
+       "[f7ff0000000000000~\".inf\",f7ff0000000000000~\"+.inf\",ffff0000000000000~\"-.INF\",nan~\".nan\",nan~\".NaN\",f0~\"0.0\",f8000000000000000~\"-0.0\",f7ff0000000000000~1e999,ffff0000000000000~-1e999,f0~1e-999,f1~5e-324,f0~\"2.4703282292062327e-324\"]");
+  Case("[1.7976931348623157e308, 1.7976931348623159e308, 9007199254740993.0, 1E+06, 0.1, 6.626e-34, -3.1415, 123456789012345678901234567890.0]",
+       "[f7fefffffffffffff~\"1.7976931348623157e308\",f7ff0000000000000~\"1.7976931348623159e308\",f4340000000000000~\"9007199254740993.0\",f412e848000000000~\"1E+06\",f3fb999999999999a~\"0.1\",f390b85f8c5445f02~\"6.626e-34\",fc00921cac083126f~\"-3.1415\",f45f8ee90ff6c373e~\"123456789012345678901234567890.0\"]");
+  Case("[0, 00, -0, +0, 007, 0x0, 0o0, 0x7fffffffffffffff, 0x8000000000000000, 0o777777777777777777777, 0o1000000000000000000000]",
+       "[0~0,0~00,0~-0,0~\"+0\",7~007,0~0x0,0~0o0,9223372036854775807~0x7fffffffffffffff,big~0x8000000000000000,9223372036854775807~0o777777777777777777777,big~0o1000000000000000000000]");
+  Case("[9223372036854775807, 9223372036854775808, -9223372036854775808, -9223372036854775809, 0X1, 0b1, -0x1, 1__0, 1.0.0, 0x, 0o, +, -., .]",
+       "[9223372036854775807~9223372036854775807,big~9223372036854775808,-9223372036854775808~-9223372036854775808,big~-9223372036854775809,s0X1,s0b1,s-0x1,s1__0,s\"1.0.0\",s0x,s0o,s\"+\",s\"-.\",s\".\"]");
+  Case("[tru, truE, TRUE, NULL, nULL, ~~, .INf, +.nan, 1e, 1e+, .e1, 1.e1, \"true\", '~']",
+       "[stru,struE,true~TRUE,null~NULL,snULL,s\"~~\",s\".INf\",s\"+.nan\",s1e,s\"1e+\",s\".e1\",f4024000000000000~\"1.e1\",strue,s\"~\"]");
+  Case("a: b\nc:\n- d\n-   - e\n    - f\n  \n- g:\n  - h\n  i: j\n",
+       "{a=sb,c=[sd,[se,sf],{g=[sh],i=sj}]}");
+  Case("a:\n  - b\n  -\n    c\n  - ? d\n    : e\n  - ? f\n",
+       "{a=[sb,sc,{d=se},{f=null~\"\"}]}");
+  Case("- |2-\n    a\n   b\n- >+\n  a\n  b\n\n\n- >\n  a\n\n  b\n   c\n  d\n",
+       "[s\"  a\\u000a b\",s\"a b\\u000a\\u000a\\u000a\",s\"a\\u000ab\\u000a c\\u000ad\\u000a\"]");
+  Case("a: |\n\n\n  b\n  \n c: d\n",
+       "!duplicate syntax unsupported");
+  Case(">\n\ta\n  b\n",
+       "s\"\\u0009a\\u000a  b\\u000a\"");
+  Case("- >1\n   a\n  b\n",
+       "[s\"  a\\u000a b\\u000a\"]");
+  Case("\"a\\\n  b\\  \n   \\  c \n\n d\"",
+       "s\"ab    c\\u000ad\"");
+  Case("'a\n\n\n b '' \t\n c'",
+       "s\"a\\u000a\\u000ab ' c\"");
+  Case("\"\\x41\\u00e9\\U0001F41F\\0\\a\\b\\t\\\t\\n\\v\\f\\r\\e\\ \\\"\\/\\\\\\N\\_\\L\\P\"",
+       "s\"A\u{e9}\u{1f41f}\\u0000\\u0007\\u0008\\u0009\\u0009\\u000a\\u000b\\u000c\\u000d\\u001b \\\"/\\\\\\u0085\u{a0}\\u2028\\u2029\"");
+  Case("{a: [b, {c: d}], ? e : f, ? g, : h, \"i\":j, k: , l}",
+       "{a=[sb,{c=sd}],e=sf,g=null~\"\",\"\"=sh,i=sj,k=null~\"\",l=null~\"\"}");
+  Case("[a: b, ? c : d, : e, \"f\":g]",
+       "[{a=sb},{c=sd},{\"\"=se},{f=sg}]");
+  Case("[a, {h: i}: j]",
+       "!unsupported");
+  Case("[\"\\ud83d\\udc1f\"]",
+       "[s\"\u{1f41f}\"]");
+  Case("[a, [b, c], {}, [], ]",
+       "[sa,[sb,sc],{},[]]");
+  Case("{a: b, a: c}",
+       "!duplicate");
+  Case("[?a, -b, :c, a?b, a-b]",
+       "[s\"?a\",s-b,s\":c\",s\"a?b\",sa-b]");
+  Case("&a a: &b b\n*a : *b\n",
+       "!duplicate");
+  Case("&a a: &b b\nc: *b\nd: *a\n",
+       "{a=sb,c=sb,d=sa}");
+  Case("- &a [1, {b: 2}]\n- *a\n- [*a, *a]\n",
+       "[[1~1,{b=2~2}],[1~1,{b=2~2}],[[1~1,{b=2~2}],[1~1,{b=2~2}]]]");
+  Case("- &a\n- *a\n",
+       "[null~\"\",null~\"\"]");
+  Case("&a &a b",
+       "!duplicate syntax unsupported");
+  Case("- &a\n  b: *a",
+       "!unsupported");
+  Case("!!map {a: !!seq [!!str , ! ]}",
+       "{a=[s\"\",s\"\"]}");
+  Case("!!str\na: b\n",
+       "!syntax");
+  Case("- !!str\n- !!null\n- !!int 1\n- !!float 1\n- !!float \"1\"\n- !<tag:yaml.org,2002:int> 2\n",
+       "[s\"\",null~\"\",1~1,f3ff0000000000000~1,f3ff0000000000000~1,2~2]");
+  Case("a: ! 12\nb: !!str 12\nc: !!int \"12\"\n",
+       "{a=s12,b=s12,c=12~12}");
+  Case("a : b\n\"c\" : d\n'e': f\n",
+       "{a=sb,c=sd,e=sf}");
+  Case("a b c:   d e f   \n",
+       "{\"a b c\"=s\"d e f\"}");
+  Case("it's: it's\n",
+       "{\"it's\"=s\"it's\"}");
+  Case("a: b#c #d\n",
+       "{a=s\"b#c\"}");
+  Case("http://a.b/c: http://d.e:80/f\n",
+       "{\"http://a.b/c\"=s\"http://d.e:80/f\"}");
+  Case("a:: b\n",
+       "{\"a:\"=sb}");
+  Case("a: b:c\n",
+       "{a=s\"b:c\"}");
+  Case("-a: -b\n",
+       "{-a=s-b}");
+  Case("- - - a\n",
+       "[[[sa]]]");
+  Case("- a: b\n  c: d\n",
+       "[{a=sb,c=sd}]")
+END Cases0;
+
+PROCEDURE Cases1(Case, Merge: Check);
+BEGIN
+  Case("a:\n  b\n  c\nd: e\n",
+       "{a=s\"b c\",d=se}");
+  Case("a\nb\n\nc\n",
+       "s\"a b\\u000ac\"");
+  Case("a: \"b\n  c\"\n",
+       "{a=s\"b c\"}");
+  Case("a:\n  \"b\": c\n",
+       "{a={b=sc}}");
+  Case("a: [b,\n  c]\n",
+       "{a=[sb,sc]}");
+  Case("a:\u{d}\n  b: c\u{d}\n",
+       "{a={b=sc}}");
+  Case("a:\u{d}  b: c\u{d}",
+       "{a={b=sc}}");
+  Case("\u{feff}a: b",
+       "{a=sb}");
+  Case("a: b\n\t\n# c\n",
+       "{a=sb}");
+  Case("- a\n # b\n- c\n",
+       "[sa,sc]");
+  Case("  - ?   - \u{1f41f}\u{d}  : \t[  ] # c\u{d}# c\u{d}- a,b\u{d}- 12:30\u{d}--- - \u{d}-\t-5 a,b\u{d}- &x-1 |\t#c: d\u{d}# c\u{d}--- > # c\u{d}    a: b\u{d}    a b\u{d}...\u{d}",
+       "!duplicate syntax unsupported");
+  Case("%YAML 1.1\n---\ng:\t-x \n \ta,b\nb:\nd:\t#c: d\n  -  #\n    {  #\n\n    \"'\n   \t: \": [  {  ? 2026-12-26:\n   ,  q\"q: !e!str &b ...x,  \u{e9}: \"\t\n  \n     \\fa\\b\\\n     \"  },]   } # c\n:x -x: ! 1e3 99999999999999999999  #\n",
+       "!syntax");
+  Case("\u{feff}- \"\u{85}\\u263A\"\t#c: d\n- b: \t'\"\u{85}\t\\n\n   '\t#c: d\n  h : '' # c\n  c:  -\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff} \nhttp://x/y?z ~\t#c: d\n---  #\n|\n\n  text\n   more\n  a b\n  text\n  \tmore\n",
+       "s\"http://x/y?z ~\"\u{1e}s\"\\u000atext\\u000a more\\u000aa b\\u000atext\\u000a\\u0009more\\u000a\"");
+  Case("&a *x-1 :  *x-1",
+       "!duplicate syntax unsupported");
+  Case("|  #\n    text\n    \tmore\n    # no\n     more\n---\nb :\t\"\\\n\n   a\"  #\ng: \t|  #\n # no\n text\n\n---\nf: \t#c: d\n-\t*a # c\n- \n- --\n",
+       "!syntax");
+  Case("--- !<tag:yaml.org,2002:str> c:\n  \t-\t#c: d\na: \t&b c x-  \n \ta!\n",
+       "!duplicate syntax unsupported");
+  Case("--- # c\n- \t&\u{e9} .nan 1.5 a! # c\n- &a .5 1.5\t\n \t---x 12:30 <<\n",
+       "[s\".nan 1.5 a!\",s\".5 1.5 ---x 12:30 <<\"]");
+  Case("   # c: - \ne:  #\n  \t*c \n&b g:   #\n",
+       "!syntax");
+  Case("  a:  #\n >+\n  a: b\n  \tmore\n  \tmore\n  a b\n  '\n    \na : > # c\n  \n']''': *c # c\nx[1]: \n  e:  \"\u{7f}\"\t#c: d\n",
+       "!duplicate syntax unsupported");
+  Case("d: \"\t\u{d}\n \u{d}\n  \t\\\u{d}\n   \"  #",
+       "{d=s\"\\u000a\"}");
+  Case("#\u{d}\n%x\u{d}\n--- - *b  #\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("---   \"k0\":\t#c: d\n - a#b -x 1_000: >+\t#c: d\n       text\n   f: \n   -\n   False: |-  #\n   \n    '\n\n",
+       "!duplicate syntax unsupported");
+  Case("-.inf  ##\n",
+       "ffff0000000000000~\"-.inf\"");
+  Case("\u{feff}-  a! -5\u{d}\n- g: \",\\\u{d}\n     \"\u{d}\n  : \u{d}\n",
+       "[s\"a! -5\",{g=s\",\",\"\"=null~\"\"}]");
+  Case("\u{feff}&a a :  &x-1 \"#\\n- \" \n  \n   key\n#\ng : \tno\n---  #\n1.5 true  #\n",
+       "!duplicate syntax unsupported");
+  Case("  -   - %x --\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}%TAG !e! tag:yaml.org,2002: # c\n---\n\"k0\":\n  c: !!map \n    e:\n     - |+\n?  # c\n    \"k0\": &a   #\n        ? \ta:b # c\n        :  :x null !: |\n               a b\n               a b\n               a b\n               # no\n                more\n                more\n# c\n        a: &x-1 \n        -  \"k0\": it's\n           &a 1_000: \t1.5  #\n    a: true\n&b d:\ta! +7 # c\n\u{e9} :\n",
+       "!unsupported");
+  Case("  g :  #\n",
+       "{g=null~\"\"}");
+  Case("c: >- # c\n\n#\ng: '\n   '\n",
+       "{c=s\"\",g=s\" \"}");
+  Case("  g : # c\u{d}   # c: - \u{d}  \"k0\" : *a \u{d}a:   \u{d}",
+       "!duplicate syntax unsupported");
+  Case("f: &\u{e9} >\n '\n  \n\"k1\":\n- - '\\\u{7f}'''\t#c: d\n  -\n    &b &a \",\\ud83d{: ,\": a#b <<\n    b: # c\n\t\n\"k2\": &\u{e9}   #\n  1. :\n  c:  >1-\n\n  0xffffffffffffffffff :\t\"\"\n  &a: e : &b  # c\n# c\n",
+       "!duplicate syntax unsupported");
+  Case("--- 1 # c\n",
+       "1~1");
+  Case("    \nc:\t&a [1.: x[1] @ a#b\n\n  ,on:\"\u{feff}\\\n\n   \\\": \\\n   \"  ]\n   # c: - \n",
+       "!duplicate syntax unsupported");
+  Case("0xffffffffffffffffff\n%TAG !e! tag:yaml.org,2002:\n---\t#c: d\n-  |+ # c\n  a b\n\n\n  a: b\n-  ?\n      \t\"\"\n   :  g: &a: -x 012 1e3\n   ? \"\"  #\n   : |-1  #\n    \tmore\n    \u{e9} \n    a: b\n    # no\n   \"k2\": \t|2\n     \n     a b\n\n\t\n   0xffffffffffffffffff <<:\t#c: d\n     \"\" : ~ +7 False\n     \"k1\":  '  \n  \n      ---\n\t\n      \t'\n#\n--- *a :\tq\"q 0x1F  #\nd: # c\n   -5 012  #\n? &x-1 \n: \t#c: d\n",
+       "!duplicate syntax unsupported");
+  Case("- &a: !!set &\u{e9} b # c\n   # c: - \n- |4-\t#c: d\n\n    - x\n\n# c\n- \t|-  #\n\n \n a b\n   \n---   : \n a :\n   { # c\n  \"=\" : &c { '': &b {2026-12-26 .nan:\n  *x-1  # c\n    ,  1. :  ,  =:  }, # c\n  }   }\n   # c: - \n\"\":   #\n\n    \"k0\":  on 0x1F\n\"\" :\t|-\n    \n",
+       "!duplicate syntax unsupported");
+  Case("> # c\n# no\n\u{7f}\u{e9} \n",
+       "!duplicate syntax unsupported");
+  Case("   # c: - \u{d}\n|+\u{d}\ntext\u{d}\n--- h : \u{d}\n \u{d}\n  1_000:  !e!str &a 1. 1\u{d}\n---\t#c: d\u{d}\n*x-1  # c\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("|\u{d}\n\u{d}\n---\u{d}\n? -\u{d}\n   # c: - \u{d}\n: \u{d}\n  -\u{d}\n    h :  \"\"\u{d}\n    c:\ta#b # c\u{d}\n \u{d}\n%TAG !e! tag:yaml.org,2002:\u{d}\n---\u{d}\nb: >\u{d}\n \tmore\u{d}\n # no\u{d}\nd : \t!!bool [  \"\n,\u{d}\n \",\u{d}\n  [!!str &c 12:30 -\u{d}\n \t@\u{d}\n  ,\u{d}\n\u{d}\n  {\u{d}\n\u{d}\n   ? \"\": *x-1 \u{d}\n\u{d}\n ,  }\t#c: d\u{d}\n\u{d}\n   ,\u{d}\n\u{d}\n  :  # c\u{d}\n     ]  ]\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("%YAML 1.1\n-- # c\n&x-1 c:\n\t   \t.5 a#b true  #\n...  #\n--- b :  \"1\" # c\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}---\u{d}  - |4 # c",
+       "[s\"\"]");
+  Case("\n\"\\e\\t\": \n\n  a:\n    - '  \n  \n      \t\n\n     #'  #\n\"\\/\" /\" : ! &a >\t#c: d\nd: on\n\"k3\":   #\n- 1\t#c: d\n-  \"\\uD83D\\uDE00: \\e- ---\"  #\n- ''  #\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}--- # c\ne: \t\"\\\n\n   \\L\\a\"\n  \ton\n# c\nb :\t#c: d\n-  b\n- # c\n- \t\"\"\n---\nd:\n  e:\n  ! &\u{e9} b: \"1\\\n\n   1\n  \n\t   - \"  #\n...\n",
+       "!duplicate syntax unsupported");
+  Case("--- << : \t> # c\u{d}  a: b\u{d}\u{d}  \u{e9} \u{d} \u{e9} \u{d}  \tmore\u{d}  \u{d}  \u{e9} \u{d}    \u{d}\"k1\" : &b ''\u{d}",
+       "!duplicate syntax unsupported");
+  Case("|- # c\n   more\n  text\n",
+       "!duplicate syntax unsupported");
+  Case("\u{e9}\n---\n  -  >-\n    more\n\n",
+       "s\"\u{e9}\"\u{1e}[smore]");
+  Case("- |-  #\u{d}\n\t\u{d}\n-\t>\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("---\t#c: d\n- \t|  #\n# c\n- !<tag:yaml.org,2002:str> &x-1 \"k0\":  #\n    \"b c\\r\\f\u{2028}\\v\": \"\n     \"\n    : \n      !x g:  \"\"\n      c:\t&a: !!null a\n \n      &a: '\\n # x---': &b \t!!str { true .5: [  ?x\t#c: d\n         ] ,%x: '',  }\n...  #\n",
+       "!duplicate syntax unsupported");
+  Case("---\u{d}\n+7  #\u{d}\n",
+       "7~\"+7\"");
+  Case("-.inf\u{d}",
+       "ffff0000000000000~\"-.inf\"")
+END Cases1;
+
+PROCEDURE Cases2(Case, Merge: Check);
+BEGIN
+  Case("12:30\u{d}%TAG ! tag:yaml.org,2002:\u{d}---\t#c: d\u{d}:\t\"#\t\u{d} \t\\n\t\\\u{d}\u{d}   \"\u{d}f: \u{d}   # c: - \u{d}!!map &a b:  \"\"\u{d}b:\u{d}",
+       "!duplicate syntax unsupported");
+  Case(" c: >1\t#c: d\n   \tmore\n\n   a: b\n  !!bool &c e:\n     \t%x\n  b :\n  - \"\\e\\ud83d\\ud83d\t\n\t\n     \"\n  - \n    - \"\n\n     \\n\\L\"\n  -  -\n       &a [  #\n\n      \"\\uD83D\\uDE00\"  ,  { # c\n\n       }\n      ,  ] # c\n  g: \"\u{7f}\\L\" # c",
+       "!duplicate syntax unsupported");
+  Case("%FOO barbar baz\u{d}\n---  #\u{d}\n|-  #",
+       "s\"\"");
+  Case(" key # c\n",
+       "skey");
+  Case("    \n>\n\u{e9} \n",
+       "s\"\u{e9} \\u000a\"");
+  Case("-  c\u{d}- &a 012\u{d}---\u{d}--\u{d}--- |\n: '\\''\"'\u{d}? \t\"\"\t#c: d\u{d}:\t\"- \u{e9}\\e\" # c\u{d}",
+       "[sc,12~012]\u{1e}s--\u{1e}s\": '\\\\''\\\"'\\u000a? \\u0009\\\"\\\"\\u0009#c: d\\u000a:\\u0009\\\"- \u{e9}\\\\e\\\" # c\\u000a\"");
+  Case("\t\n>\t#c: d\n  \n  \tmore\n",
+       "s\"\\u000a\\u0009more\\u000a\"");
+  Case("\u{feff}  h: \u{d}\n-  #\u{d}\n    \u{d}\n- -\t#c: d\u{d}\n# c\u{d}\n  - - '\\n\u{2028}'\u{d}\n    -\t#c: d\u{d}\n     - '  \u{d}\n  \u{d}\n      \u{d}\n\u{d}\n      ' # c\u{d}\n    -\t'\t\u{e9} '\u{d}\n-\t2026-12-26 it's\u{d}\n#\u{d}\n...  #",
+       "!duplicate syntax unsupported");
+  Case("\u{d}f: # c\u{d}   '\"  ''\u{d} \u{d} \t\u{2028}'\u{d}h:\u{d}-\u{d}  \t|\u{d}  \tmore\u{d}- - >1  #\u{d}\t\u{d}- a#b\u{d}   # c: - \u{d}? &a \u{d}    &x-1 !<tag:yaml.org,2002:str> h:  #\u{d}: '\\n'\u{d}b :\t#c: d",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}- \n",
+       "[null~\"\"]");
+  Case("%TAG !! !x\t#c: d\n---\n&\u{e9} { \"1\":\n   }",
+       "{1=null~\"\"}");
+  Case("...",
+       "");
+  Case("\u{feff}--- # c\n- {\n  a!&b [x[1]\t#c: d\n  ,[ , ] # c\n  ,' # x\u{85}---'  \t#c: d\n   ],\n  }\t#c: d\n",
+       "!duplicate syntax unsupported");
+  Case("# c",
+       "");
+  Case("-  # c\n    \n",
+       "[null~\"\"]");
+  Case("  - - >+  #\n  - '\"\u{e9}# \n\n   1'\n#\n  -  # c\n- # c\n- - | # c\n\n\n    \tmore\n    text\n   # c: - \n",
+       "!duplicate syntax unsupported");
+  Case("b: [it's,?x  \n   http://x/y?z:\n q\"q  ,[\"\\Pa\"  , <<, 1_000 # c\n\n ,  ]]\nd : &\u{e9} \n  h:\t| # c\n      \n  &a g:\n     !!null &a null a:b\n  ?\n  : \n    c:\n    - [,  ]\n  d: # c\n   \t@\n    \n \nf :  |\t#c: d\n\n\n   \n\nb :\t>\t#c: d\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}---   ? 0 012  #\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}%FOO bar baz\u{d}---\u{d}|+\t#c: d\u{d}      \u{d}    \u{d}    a: b\u{d}     more\u{d}     more\u{d}    \tmore\u{d}--- +7 \u{1f41f} 012  #\u{d}",
+       "!duplicate syntax unsupported");
+  Case("1.5\t#c: d\u{d}\n",
+       "f3ff8000000000000~\"1.5\"");
+  Case("g:  a#b --\n\"\t\\U0001F41F\": \"\"\n",
+       "{g=s\"a#b --\",\"\\u0009\u{1f41f}\"=s\"\"}");
+  Case("\u{feff}{? ?x:\n*a , 'b c1 : \t\n  ':\n[a:b: , # c\n \":x\" : 012  ] , 2026-12-26: *a    }\t#c: d\n",
+       "!syntax");
+  Case("\u{feff} \n1.5 key it's\n",
+       "s\"1.5 key it's\"");
+  Case("  - ! |2\n   more\n  # no\n",
+       "!duplicate syntax unsupported");
+  Case("d : &b { ? -.inftrue\t#c: d\n  }\n",
+       "{d={\"-.inftrue\"=null~\"\"}}");
+  Case("\u{feff}%TAG !! !x\n---\n- - >+\t#c: d\n    # no\n    - x\n    a b\n  -\n    null  #\n  - - 0x1F\n    -  []\n",
+       "[[s\"# no - x a b\\u000a\",null~null,[31~0x1F,[]]]]");
+  Case("e : &b |\n \n\n  more\n a b\n # no\n - x\n",
+       "!duplicate syntax unsupported");
+  Case("--- # c\n",
+       "null~\"\"");
+  Case(">\n\n\t\u{e9} \n",
+       "s\"\\u000a\\u0009\u{e9} \\u000a\"");
+  Case("- |\u{d}\u{d}-\u{d}-\u{d}  \t'\\n\": ' # c\u{d}...\u{d}",
+       "[s\"\",null~\"\",s\"\\\\n\\\": \"]");
+  Case("---   -\t{ \"\t\\f  \n\t\n  \\U0001F41F \n \":\n\n   ,&b \"\\\n\n    # -  \n  \n \"\"\"    #\n   } # c\n&",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}?x",
+       "s\"?x\"");
+  Case("%FOO bar baz\n---\nh :  &a '\\'\n\n",
+       "{h=s\"\\\\\"}");
+  Case("a  #\n",
+       "sa");
+  Case("\u{feff}yes true :\u{d}   # c: - \u{d} ? \ta#b -5 # c\u{d} : \t|1  #\u{d}\u{d} &b *b : \u{d} - *c\t#c: d\u{d}\u{d}!!str &a *c : ''\u{d} \u{d}a:\t?x :x\u{d}",
+       "!duplicate syntax unsupported");
+  Case("---\n  - 1e3\n    \n",
+       "[f408f400000000000~1e3]");
+  Case("a: \u{d}  g: \"  \\u263A\"\u{d}  g : &c !<tag:yaml.org,2002:str> >- # c\u{d}    a: b\u{d}     more\u{d}    \tmore\u{d}\t\u{d}  c:  \"b c\\P---\"\t#c: d\u{d}#\u{d}f :  \"\u{d}  \u{d}   \"\u{d}d: \ton\u{d}",
+       "!duplicate syntax unsupported");
+  Case("%TAG !! !x  #\u{d}---\u{d}\"k0\" : >-\u{d}.nan b: it's  #\u{d}",
+       "{k0=s\"\",\".nan b\"=s\"it's\"}");
+  Case("  h: [\n\n  \"\\7   \t\n \n \n\n \\\n \\\n\n \",]\n",
+       "!duplicate syntax unsupported");
+  Case("-\t!x \u{1f41f} a#b\n-  c\n",
+       "!unsupported");
+  Case("\n{:\"]\u{e9}\u{2028}\n\t\n\\b\" ,&a a!:\n!!map [\n\n]\n\n  }\t#c: d\n",
+       "!duplicate syntax unsupported");
+  Case("true\n",
+       "true~true");
+  Case("---x << --\u{d}\n...  u",
+       "!duplicate syntax unsupported");
+  Case("a!\u{d}\n\u{d}\n  \tit's\t#c: d",
+       "s\"a!\\u000ait's\"");
+  Case("\u{feff}[ # c\u{d}\n  '#'\u{d}\n \n ] # c\u{d}\n",
+       "[s\"#\"]");
+  Case(" :\n   # c: - \n---\n- \n  b:\n  b: 99999999999999999999  #\n  \"k2\": \t#c: d\n#\n  - \t\"\\N: \"  #\n  - !!seq \"\u{2028}\\a  \n   \\\n\n   \u{2028}\"\n  -\t|+\t#c: d\n      text\n      \n      \n       more\n      - x\n      '\n# c\n  c : *b # c\n- 'b c  \u{7f}'\n\t\n-\n >+  #\n  # no\n---\na:b\n",
+       "!duplicate syntax");
+  Case("  -  \"\u{e9}\"\n- &a: '''\n\n '\n-   #\n - \t\"\"  #\n - |+4\t#c: d\n     \tmore\n      more\n     \n     - x\n     '\n     a: b\n#\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}%YAML 1.1\u{d}---\u{d}\"k0\" : \"\\\u{d}   \u{d}\u{d} \"\u{d}99999999999999999999:\u{d}c:  \" \u{d} \t\\\u{d}\u{d}   \"\t#c: d\u{d}&x-1 = it's:\t&c !!null >  #\u{d}  more\u{d} \tmore\u{d}",
+       "!duplicate syntax unsupported");
+  Case(" \n---\n  - \t#c: d\n- *a # c\n-\n    - \t',\\n # x' # c\n",
+       "!duplicate syntax unsupported");
+  Case("    \u{d}\n?\u{d}\n: \t*b\u{d}\nb:  #\u{d}\na: &b \u{d}\n  - h: *x-1\t#c: d\u{d}\n    h:\u{d}\n        - &a \t#c: d\u{d}\n\t\u{d}\n        -\u{d}\n         a x[1] \u{e9}\u{d}\n           \tc\t#c: d\u{d}\n        -   -  a! # c\u{d}\n    &c d: >-\u{d}\n     \tmore\u{d}\n     \u{d}\n\u{d}\n     # no\u{d}\n    a:  #\u{d}\n--- f : \"\u{d}\n ---\u{d}\n \\f1\"  #\u{d}\n",
+       "!duplicate syntax unsupported")
+END Cases2;
+
+PROCEDURE Cases3(Case, Merge: Check);
+BEGIN
+  Case("--- 1.5 yes b\n%TAG !! !x\n---\n-  b 2026-12-26\n-  #\n  \tit's\n- |-\n  # no\n  - x\n  # no\n  text\n\n  \tmore\n",
+       "s\"1.5 yes b %TAG !! !x\"\u{1e}[s\"b 2026-12-26\",s\"it's\",s\"# no\\u000a- x\\u000a# no\\u000atext\\u000a\\u000a\\u0009more\"]");
+  Case("\u{feff}---\u{d}\n?  |4+ # c\u{d}\n    \u{e9} \u{d}\n      \tmore\u{d}\n: a\u{d}\ng:\t*a # c\u{d}\nq\"q:   #\u{d}\n- &b http://x/y?z  #\u{d}\n-  #\u{d}\n  1_000\u{d}\n-\t>2  #\u{d}\n    \u{d}\n  \u{d}\n",
+       "!syntax");
+  Case("\u{feff}  &a: \t!!st%72 '\u{85}\\' :\u{d}\n '\u{7f}'\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("- &x-1 f:\t\"{,\n   \"\t#c: d\n- ''  #\n",
+       "[{f=s\"{, \"},s\"\"]");
+  Case("- \n-\n   \t! &a {=:\n x-  #\n }\n\t\n---\n-  #\n ''\t#c: d\n\t\n--- |\n",
+       "[null~\"\",{\"=\"=sx-}]\u{1e}[s\"\"]\u{1e}s\"\"");
+  Case("| # c\n---\t#c: d\nf:  !!null &a \"\\b\\ \n  \n  \"\n\nb: \t\u{e9} \n\n  12:30 2026-12-26\t#c: d\n--- !!st%72 f: !x \t#c: d\n  - \"1\u{85}\\a\"\n   # c: - \n&\u{e9} h:  no 1e3\t#c: d\na : *c  #\n",
+       "!duplicate syntax unsupported");
+  Case("  -  !!st%72 &a h :\u{d}      &a: true\u{d}   *x-1  :  *x-1 \t#c: d\u{d}   \"k2\" :  False b :x  #\u{d}",
+       "!duplicate syntax unsupported");
+  Case("%YAML 2.0\n--- # c\nkey\t\n\n \ta:b\n--- # c\nb : \n-\n   \t0xffffffffffffffffff no\t\n\t\n \t.5\n- &\u{e9} \n  - &\u{e9} 1e3\n  - ! &b \"'\\ \"  #\n---  #\n",
+       "!unsupported");
+  Case("\u{feff}#\n|\n a: b\n\n",
+       "s\"a: b\\u000a\"");
+  Case("d: \t*a # c\n%TAG !e! tag:yaml.org,2002:\n---\n>-\n  a: b\n  \n  a: b\n   more\n\n\n",
+       "!duplicate syntax unsupported");
+  Case("  a : >1\n!!st%72 &b ! : \t#c: d\n  d : \n    - *a :  #\n      \u{1f41f}: \n        a:\t\"\\\n\n             \n         \" # c\n        h : @\n#\n    -\t{ } # c\n  b:\n  e :\t#c: d\n    &b f : on  #\n    : \n   # c: - \n      -\t&a  !!null |\n        - x\n        \n        '\n      -  >+\n          \tmore\n          \u{e9} \n          - x\n          \u{e9} \n# c\n  c:  >+\n    a b\n    \tmore\n    a: b\n    a: b\nc: &b -  #\n",
+       "!duplicate syntax unsupported");
+  Case("---\u{d}\n  - &b ! :x 99999999999999999999\u{d}\n\u{d}\n -\t#c: d\u{d}\n-\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}: \t|\t#c: d\n\n  '\n    \n... # c\n",
+       "{\"\"=s\"\\u000a'\\u000a  \\u000a\"}");
+  Case("  {  }\u{d}---\u{d}- +7 99999999999999999999 @\u{d}",
+       "{}\u{1e}[s\"+7 99999999999999999999 @\"]");
+  Case("e:  \"  \n \t\"\n",
+       "{e=s\" \"}");
+  Case("   # c: - \u{d}\n---\u{d}\n1. 99999999999999999999 \u{e9}  #\u{d}\n",
+       "s\"1. 99999999999999999999 \u{e9}\"");
+  Case("---  #\nb\t#c: d\n...\n",
+       "sb");
+  Case("\u{feff}--- &b h: # c\n  d: \n  - > # c\n\n  - \n  - ? |  #\n    :\n      !!int &a >2\n      \tmore\n      text\n      \tmore\n\nh:   #\n\t  - h: 1_000 # c\n\t\n",
+       "!duplicate syntax unsupported");
+  Case("?  c true # c\n: \t\"\n \"\n \n 99999999999999999999  #\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}- &c x[1] # c\u{d}\n- \u{d}\n-\u{d}\n  |2\u{d}\n  a: b\u{d}\n  a: b\u{d}\n\u{d}\n... # c\u{d}\n",
+       "[s\"x[1]\",null~\"\",s\"a: b\\u000aa: b\\u000a\"]");
+  Case("%FOO bar baz # c\n---  #\nd:\n   \t&a {'''\u{7f}- \u{7f}  ': , ,&b 2026-12-26:[-.inf&x-1 \"- a\"\n  ,-.inf    ]}  #\n   # c: - \n",
+       "!duplicate syntax unsupported");
+  Case("h: \t\"\u{e9}\"\t#c: d\n",
+       "{h=s\"\u{e9}\"}");
+  Case("---\nf : \n    -  *b\t#c: d\n \nc:  # c\n?   a: {  1 ~:  ,   : {  #\n       012:  ,@: 99999999999999999999 ...x\t#c: d\n     \n\n     }\n     ,\t#c: d\n\n      }\t#c: d\n    \"k1\":\n       |  #\n         more\n# c\n: \tq\"q 0xffffffffffffffffff\n...\n",
+       "!duplicate syntax unsupported");
+  Case("%FOO bar baz\t#c: d\u{d}\n---\t#c: d\u{d}\n\"k0\": \u{d}\n  -\t&a \"\\x41\\ \\P\t\u{d}\n\u{d}\n   \t\\ud83d\"  \u{d}\n   null\u{d}\n# c\u{d}\nd : \u{d}\ng:  1_000 a,b 012  #\u{d}\n&\u{e9} \"b c\\U0001F41F\": # c\u{d}\n +7 !\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("c: False  #\u{d}\"k1\": >\u{d}      \u{d}    '\u{d}g: a! # c\u{d}# c\u{d}*a  :\u{d}   ! &x-1 \"\\ud83d\u{85}  \\\u{d} #\"  #\u{d}# c\u{d}---\u{d}- \t-.inf\u{d}- ",
+       "!duplicate syntax unsupported");
+  Case("d:\n&a =: *a # c\n",
+       "{d=null~\"\",\"=\"=s\"=\"}");
+  Case("%FOO bar baz  #\n---\t#c: d\na : &a: \n \n  :  #\n    \"\\P \n   \" # c\n f: # c\n    \"\"\t#c: d\n#\n...\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}-  a: \n   - \t'b  '  #\n#\n   c :  #\n      ?x\t#c: d\n- \n",
+       "[{a=[s\"b  \"],c=s\"?x\"},null~\"\"]");
+  Case("%YAML 2.0\u{d}---\u{d}*c : &\u{e9} \"\u{d}  \t\\\t\"  \u{d}   !\u{d}",
+       "!duplicate syntax unsupported");
+  Case(">+\n  more\n",
+       "s\"more\\u000a\"");
+  Case("-   - *c  : \t#c: d\n        -  \"\\0{\u{85}b ca\":\n      d :\t' \n       \"'  #\n      \"k2\":  --\n      '\"\\nb c\\ # x':  {\n        ? \"\\a\u{85}\"on\n          } # c\n    -\t#c: d\n      !!map g:\t-- False\n    - \t1.5\n    \n",
+       "!duplicate syntax unsupported");
+  Case("- \t*b \n-  0o17 0xffffffffffffffffff 12:30 # c\n\n--- -x b\n---\n>\n\n\n  text\n  # no\n",
+       "!syntax");
+  Case("\u{feff}  - \u{d}    - g:\t= # c\u{d}      a: \"\\n\\\u{d}\u{d}       \\\t{\u{e9}\"\t#c: d\u{d}# c\u{d}    - \u{d}     - 1.5:   #\u{d}        h:  1.5\u{d}        a: \t1.\u{d}       &b \"k1\" : \t-- # c\u{d}# c\u{d}       .5 a:b ?x: \t{\"\\n\u{85} \u{d}  \u{d}          \":'  \\n'  }\t#c: d\u{d}       -- :  0o17\u{d} 7\u{d}        ?x  #\u{d}     -  *a \u{d}\u{d}     - &a |\u{d}          more\u{d}         \tmore\u{d}         a b\u{d}",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}a:b : \t\"\"  #\u{d}\nb :\t#c: d\u{d}\n  \": \t\\f\u{d}\n   \t{\"  #\u{d}\n",
+       "{\"a:b\"=s\"\",b=s\": \\u0009\\u000c {\"}");
+  Case("&c \"k0\": &a !!str \nh : \t99999999999999999999 -x\n---\t#c: d\n- -\tq\"q\n-\n &\u{e9}  !!null -\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}\n--- - -\n- *b  #\n- \t|-  #\n  \n  a b\n\n   more\n  \u{e9} \n  a: b\n#",
+       "!duplicate syntax unsupported");
+  Case(">+\t#c: d\n    a: b\n     more\n\n",
+       "s\"a: b\\u000a more\\u000a\\u000a\"");
+  Case("---\n-  &a !!st%72 h : # c\n   e:\n     key # c\n   c: #      -\n#\n       b:\n     - \t{ # c\n       -: 1.5 a!\n        , } # c\n\t\n",
+       "!duplicate syntax unsupported");
+  Case("*b :  *b  #\u{d}\n",
+       "!syntax unsupported");
+  Case("---\n  :\n \tno\n#\n",
+       "!duplicate syntax unsupported");
+  Case("\"- {\u{85}r\u{d}",
+       "!duplicate syntax unsupported");
+  Case("5  \ne:\t|\n\t  a b",
+       "!duplicate syntax unsupported");
+  Case(" \ne: \t|1 # c\n a b\n\n \n # no\nb: \n  ?  -5\n  : = # c\n#\n\": 1a\": \n- \"\t\n \t\\r\\-/\"  #\n\t\n",
+       "!duplicate syntax unsupported");
+  Case("%YAML 1.1\t#c: d\u{d}---\u{d}: 2026-12-26\u{d}1 12:30: \tkey\u{d}\"k2\": '  \t] \u{d}     '\u{d}...\u{d}",
+       "{\"\"=s2026-12-26,\"1 12:30\"=skey,k2=s\"  \\u0009] \"}");
+  Case("0o17 # c\n---\t#c: d\n- # c\n- \t\u{1f41f} true\n# c\n- x[1] -5  #\n--- q\"q\n",
+       "15~0o17\u{1e}[null~\"\",s\"\u{1f41f} true\",s\"x[1] -5\"]\u{1e}s\"q\\\"q\"");
+  Case("  x-:  &b  !!st%72 !e!str 12:30\n",
+       "!duplicate syntax unsupported");
+  Case("yes 1e3: \tnull -- -x\n# c\na: >-\n# c\n---\n&a f: \n  - - g : \n        - \t\"\"\n---\n{\n\n !: {&b yes null \u{1f41f}: [-.inf null,1.5 a#b yes\n\n,]  ,  \"-x\" :  },\n\n\"\\0\"}\n",
+       "!unsupported");
+  Case("---   ?\u{d}\n:  !<tag:yaml.org,2002:str> ~",
+       "!duplicate syntax unsupported");
+  Case("- |4-\n    # no\n-\t#c: d\n- \t1.5 # c\n...\n",
+       "[s\"# no\",null~\"\",f3ff8000000000000~\"1.5\"]");
+  Case("0x1F\t#c: d",
+       "31~0x1F")
+END Cases3;
+
+PROCEDURE Cases4(Case, Merge: Check);
+BEGIN
+  Case("  - - it's b # c\n  -   #\n  -\t{on:\n   ,? :-\n    }\n   # c: !- \n# c\n",
+       "[[s\"it's b\"],null~\"\",{on=null~\"\",\":-\"=null~\"\"}]");
+  Case("...\n",
+       "");
+  Case("%TAG !e! tag:yaml.org,2002:\n---\n>-2\n\n  \n   \n  \tmore\n",
+       "s\"\\u000a\\u000a \\u000a\\u0009more\"");
+  Case("#\u{d}\"k0\": x[1]\u{d}f : !!st%72 it's\t#c: d\u{d}# c\u{d}---  #\u{d}99999999999999999999\u{d}---\t#c: d\u{d}?\u{d}   # c: - \u{d}- \t-.inf\t#c: d\u{d}:\u{d}b : \t#c: d\u{d}  - |1+\t#c: d\u{d}   text\u{d}   \u{e9} \u{d}  - &x-1 {\u{d}\u{d}   ? 1: a,b\u{d}\u{d}     }  #\u{d}#\u{d}#\u{d}?\t= <<  #\u{d}",
+       "!unsupported");
+  Case("-  -\u{d}   - \u{d}     -\u{d}\t\u{d}-\u{d}-   - \t#c: ",
+       "[[null~\"\",[null~\"\"]],null~\"\",[null~\"\"]]");
+  Case("#\n:x:\n---\nh:\n    !!bool &a \"k0\":  \"\\\n      \n\n       \"\n    ~ b 1:   #\n      b: *a \n    g:  x[1] ---x\n\" - 1\":\n  a: &a  !!int   #\n  - !!set &b |- # c\n    \n\n    \tmore\n\n   # c: - \n  e: \n      - '\u{85}\n       \n       '\n  g : # c\n  ?  ''\t#c: d\n  :   - \t~ null\n",
+       "!syntax unsupported");
+  Case("--- ? {? \u{1f41f}:\u{d} a -    }\u{d}: -x true\t#c: d\u{d}&a e:  1\u{d}   x-\u{d}?\u{0} \"\\\" \u{d} \u{d} \" # c\u{d}",
+       "!duplicate syntax unsupported");
+  Case("a: # c\n   true\n\"k1\":  #\n  \t>+\n  \n    - x\n\n     more\n    '\n    a: b\n ",
+       "{a=true~true,k1=s\"\\u000a- x\\u000a\\u000a more\\u000a' a: b\\u000a\"}");
+  Case("# c\u{d}b: \u{d}- \"\\0\"\"\\0\"\u{d} \ta  #\u{d}",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}#\n!!seq &a d:  http://x/y?z # c\n#\n...",
+       "!syntax");
+  Case("%TAG ! tag:yaml.org,2002:\u{d}---\u{d}False key 1e3\u{d}",
+       "s\"False key 1e3\"");
+  Case("- *x-1 # c\n~:\n\n-, \t12:30 1e3\t#c: d\n...\n",
+       "!duplicate syntax unsupported");
+  Case("- \t\"\u{d} \u{d}\t\u{d}  \u{7f}\"\t#c: d\u{d}- - \u{d}  -\u{d}   \t>-\u{d}",
+       "[s\"\\u000a\\u000a\\u007f\",[null~\"\",s\"\"]]");
+  Case("\"k0\": \t*a\u{d}",
+       "!syntax");
+  Case("\u{feff}   # c: - \u{d}\n  \"k0\":\t1e3 =\u{d}\ng :  # \u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("---\n&a: f : http://x/y?z\t#c: d\n",
+       "{f=s\"http://x/y?z\"}");
+  Case("* \n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}- -\n   \t|4+'\n  \n\n\n      \n  - \n  -\t'\"]'\n\n    \n",
+       "!duplicate syntax unsupported");
+  Case("\"k0\": q\"q\n",
+       "{k0=s\"q\\\"q\"}");
+  Case("---\n? >1-\n   \n \u{e9} \n a: b\n '\n",
+       "{\"  \\u000a\u{e9}  a: b '\"=null~\"\"}");
+  Case("    \n- # c\n {yes: \n\n  ,\n\n   &a: 0o17 : {:\n [ \"  \n ,\", 1. \n\n   a: \"  \n \n   \u{7f}\"  , ? \u{1f41f}: -    #\n ]  }  ,\n\n   =:   }\n",
+       "!duplicate syntax unsupported");
+  Case("it's \u{d}",
+       "s\"it's\"");
+  Case("\u{feff}? \n:  *b\n?  |\n a: b\n%TAG ! tag:yaml.org,2002:\n---\t#c: d\n  g:\n    h: \t|-\n     - x\n \n---  #\n|\n a b\n \tmore\n a: b\n - x\n",
+       "!duplicate syntax unsupported");
+  Case("- >-  #\u{d}\u{d} \tmore\u{d}",
+       "[s\"\\u000a\\u0009more\"]");
+  Case("'- \\n''{''': \t&a {: ,  ? a:b:\n  ,  ?  : [ a,b  ,[  ,]]\n   ,}  #\n&c ---x: \n-\n- |+\n   \n\n  more\n-\t#c: d\n  !!float |-  #\n  - x\n  - x\n  - x\n  - x\n# c\n",
+       "!duplicate syntax unsupported");
+  Case("%YAML 1.2\u{d}\n---\u{d}\nc: |- # c\u{d}\n\u{d}\n  '\u{d}\n\u{d}\n\u{d}\n#\u{d}\n%TAG ! tag:yaml.org,2002:\u{d}\n---\u{d}\n  b: ! 0o17\u{d}\ng:  #\u{d}\n  \"k0\": \"\\\\1\u{d}\n     \\\u{d}\n\u{d}\n   \\q\"\u{d}\n?  # c\u{d}\n    a: >+\u{d}\n      \u{d}\n      \u{e9} \u{d}\n\u{d}\n      a b\u{d}\n      a b\u{d}\n       more\u{d}\n    &x-1 g: # c\u{d}\n    - - \t#c: d\u{d}\n:  [ {  #\u{d}\n  1_000 : [  &a: '\u{d}\n \"' # c\u{d}\n\u{d}\n   ]  \u{d}\n },False 1_000 @,---x q\"q :x:  ]\u{d}\nh :\u{d}\n\t",
+       "!duplicate syntax unsupported");
+  Case("0xffffffffffffffffff: >-\u{d} - x\u{d} a: b\u{d}",
+       "!unsupported");
+  Case("2026-12-26 a,b no",
+       "s\"2026-12-26 a,b no\"");
+  Case("\u{feff}\"k0\" :  #\n  - d:\n      - -.inf  #\n\t\n: \t#c: d\n-\nh : |  #\n  a: b\n\n\n   \n  '\n\n\"k3\":\t*a\n",
+       "!syntax");
+  Case("l# c\u{d} \u{e9} \u{d}",
+       "s\"l# c \u{e9}\"");
+  Case("---  #\n-\n- d:\t*b\t#c: d\n  a: \n  -  .5\n- -  key\n",
+       "!syntax");
+  Case("\u{feff}--- # c\u{d}f\n-  #\u{d}\n   1e3 null\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("  c :\n   \t&a: +7  #\n&a: !!str *x-1 :\n    \n- %x\n    \n\n\"k2\":  # c\n",
+       "!duplicate syntax unsupported");
+  Case("%FOO bar baz  #\n--- # c\ng: | # c\ne:  >-\n a b\n '\nh :  \"\\q\u{2028}\u{7f}\\\n\n \\0\"\nc:\t#c: d\n-  - \n     &c a:  # c\n       - *c\n       - b\n#\n",
+       "!duplicate syntax unsupported");
+  Case("%TAG !e! tag:yaml.org,2002: # c\n--- # c\nh:\n   ''  #\n\"k1\": *x-1 # c\nc:\n  q\"q False no  #\n",
+       "!syntax");
+  Case("#1e3\n",
+       "");
+  Case("%YAML 1.2\u{d}\n---\t#c: d\u{d}\n[ [  [  --\u{d}\n,]] , '\\n # x'''  ]\u{d}\n... # c\u{d}\n",
+       "[[[s--]],s\"\\\\n # x'\"]");
+  Case("\t\n&b f: \"\n\t\n   \t\"\n\t\n?   #\n: \t#c: d\n-   - &a !!set b: &\u{e9} \n      - -x !\n      -''\t#c: d\n\n      e: \n      g:\t#c: d\n        d: \t&x-1 a#b\n        c:\n\n- x-\n\na:b:\t|\t#c: d\n\n '\n '\n a b\n= \u{e9} 0o17: *a\n",
+       "!duplicate syntax unsupported");
+  Case("\t\n---   d: &b \t#c: d\n-\t*b\n\"k1\": \n  c: '\\n]'',\u{2028}'\n&\u{e9} h: |\n  a: b\n\n  \tmore\nb:\t*x-1\n",
+       "!duplicate syntax unsupported");
+  Case("{ \".5\": a!,  12:30 : *b  \t#c: d\u{d}  }  #\u{d}---  #\u{d}>+  #\u{d}    \tmore\u{d}    - x\u{d}    \tmore\u{d}    \u{d}%YAML 2.0 # c\u{d}---  #\u{d}h: &\u{e9} \t#c: d\u{d}  g: x-\t#c: d\u{d}#\u{d}",
+       "!duplicate syntax unsupported");
+  Case("- >2\u{d}\n  '\u{d}\n  \tmore\u{d}\n \u{d}\n- # c\u{d}\n  - '\u{d}\n   \"''\u{d}\n  \u{d}\n   \u{2028}'\u{d}\n- ?\t*a\u{d}\n  :\t|2+  #\u{d}\n    \u{e9} \u{d}\n    \u{d}\n     more\u{d}\n     more\u{d}\n    \u{d}\n    - x\u{d}\n",
+       "!syntax unsupported");
+  Case("|-\u{d}   more\u{d}  '\u{d}\u{d}  # no\u{d}",
+       "!duplicate syntax unsupported");
+  Case("[\n  ]  #\n",
+       "[]");
+  Case("[  \"on\": \n   ]  #\n",
+       "[{on=null~\"\"}]");
+  Case("\t-5\n",
+       "-5~-5");
+  Case("  -\u{d} 2026-12-26\t#c: d\u{d}-  # c\u{d} - &a |+\u{d}     \u{e9} \u{d}- \t#c: d\u{d}",
+       "!duplicate syntax unsupported");
+  Case("<<\n%TAG ! tag:yaml.org,2002:\n--- # c\n>2-\n  a b\n  \tmore\n   more\n  \tmore\n  # no\n  \n---\t#c: d\n&a c : b ?x b\n1:  |\t#c: d\n   more\n\n  \u{e9} \n\n",
+       "!duplicate syntax unsupported");
+  Case("a:  c\u{d}",
+       "{a=sc}");
+  Case("- - ?  0x1F ...x # c\n  -\n     {  }  #\n  -  a:b ?x =\n# c\n",
+       "[[{\"0x1F ...x\"=null~\"\"},{},s\"a:b ?x =\"]]");
+  Case("----- !!null &c a! %x a\t#c: d\u{d}\n",
+       "s\"----- !!null &c a! %x a\"")
+END Cases4;
+
+PROCEDURE Cases5(Case, Merge: Check);
+BEGIN
+  Case("# c\na:\n- &b !\ne:\t#c: d\n-  d: |+\n         \ng: q\"q\n \t---x  #\n",
+       "{a=[s\"\"],e=[{d=s\"\\u000a\"}],g=s\"q\\\"q ---x\"}");
+  Case("~ .5 <<:\n-  #\n# c\n!<tag:yaml.org,2002:str> &b e:\n  .nan %x:  #\n     \t>\t#c: d\n      \n  1_000 : yes ?x\t#c: d\nf: - 2026-12-26\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}h: \n\"k1\": \nf:\t#c: d\n...\n%YAML 1.2  #\n--- # c\n?\n  \t&\u{e9} &a q\"q it's 1.5  #\n: |-  #\nh :\t|+  #\n   \n  a: b\n\n  \tmore\n  # no\n  - x\ne:\n',  {': > # c\n   more\n  a: b\n--- [\t#c: d\n {? a:b: {\n  -- 1e3 ~ : q\"q, \"it's\":\n?x  \n }, 012 :    } ,\n\n'  \\\"'   ]\t#c: d\n",
+       "!duplicate syntax unsupported");
+  Case("\"k0\":  #\u{d}\u{d}-  >-2  #\u{d}  \u{d}   \u{d}  text\u{d}  \tmore\u{d}  \tmore\u{d}  \tmore\u{d}h : &c true 1_000 0xffffffffffffffffff\t#c: d\u{d}?  #\u{d}: [  {\u{d}\u{d}   :\u{d}  , \"no\": \t#c: d\u{d}\u{d}   , ? \"1.5\":  } ,  #\u{d}\u{d}  .5 0o17 0xffffffffffffffffff \u{d}\u{d} ]\u{d}",
+       "{k0=[s\"\\u000a \\u000atext\\u000a\\u0009more\\u000a\\u0009more\\u000a\\u0009more\"],h=s\"true 1_000 0xffffffffffffffffff\",\"\"=[{\"\"=null~\"\",no=null~\"\",\"1.5\"=null~\"\"},s\".5 0o17 0xffffffffffffffffff\"]}");
+  Case("|+\n # no\n\n  \n # no\n\n\n...\t#c: d\n",
+       "s\"# no\\u000a\\u000a \\u000a# no\\u000a\\u000a\\u000a\"");
+  Case("\t\u{d}f: yes\u{d}a : \u{d}    -  #\u{d}\"k2\" : \u{d}? |\t#c: d\u{d}---  #\u{d}>\t#c: d\u{d}'\u{d}",
+       "{f=syes,a=[null~\"\"],k2=null~\"\",\"\"=null~\"\"}\u{1e}s\"'\\u000a\"");
+  Case("  h : \tx[1] # c\n&x-1 -.inf:\n  c: \n   '':  |-+ # c\n  \u{2028}  \n     more\n\n    - x\n",
+       "!duplicate syntax unsupported");
+  Case("c: *x-1\u{d}\n--- !!float &c a!: \t!!str >\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case(":x\t#c: d\n---\n-   h: &b \u{1f41f}\t#c: d\n \n\n---\n&b c:  #\n  - ''\t#c: d\n  - \ne: 012 # c\na: '\\n' # c\n \n",
+       "s\":x\"\u{1e}[{h=s\"\u{1f41f}\"}]\u{1e}{c=[s\"\",null~\"\"],e=12~012,a=s\"\\\\n\"}");
+  Case("0o17\n---\n1.\n",
+       "15~0o17\u{1e}f3ff0000000000000~\"1.\"");
+  Case("  \"k0\" :  #\u{d}\n \t-.inf # c\u{d}\nb : \t#c: d\u{d}\n- &b   #\u{d}\n  c .5: \t#c: d\u{d}\n \u{d}\n    - !!float &a [  *a   , # c\u{d}\n      ]\u{d}\n \t\"  \u{d}\n     \\\u{d}\n\u{d}\n     \t\u{d}\n\u{d}\n      \t\" # c\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("- *x-1\n- \n- *b\n",
+       "!syntax");
+  Case("c: \t\" ,\\u263A\\\n\n \\\n \"\t\n\t\n   key  #\n%FOO bar baz\n---\n|\n- x\n more\ntext\n\n# no\n\n",
+       "!duplicate syntax unsupported");
+  Case("%TAG !e! tag:yaml.org,2002:\u{d}\n---\t#c: d\u{d}\n-- :\u{d}\n \t'\u{d}\n '\u{d}\nd :  # c\u{d}\n- \u{d}\n?\t&a >+\u{d}\n    a: b\u{d}\n: 1. # c\u{d}\n--- - key ?x x[1]\u{d}\n---\u{d}\n|\u{d}\n\u{d}\n- x\u{d}\n\tmore\u{d}\n# no\u{d}\n- x\u{d}\n# no\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}%TAG !e! tag:yaml.org,2002:\n---\n---  #\n'\"' :\n  -x\n--- -  a: &b a!\t#c: d\n-  !e!str \"k0\":\n    |-\n\n      more\n     '\n\n   &a !!int 2026-12-26:   #\n    -   ? &a:  # c\n          b:\n        : False\t#c: d\n",
+       "!duplicate syntax unsupported");
+  Case("# c",
+       "");
+  Case("%TAG !! !x\n---\n\u{e9} ?x : -x 0xffffffffffffffffff x[1] # c\n\"k1\" : >-  #\n \tmore\n  more\n \u{e9} \n a: b\n   # c: - \nd : << a:b\nd :\t#c: d\n-\n    \n-\n  h:  \u{e9}\n  %x : \" \"\n  ?  #\n   =: \"\\f \"\n  : *b \n  ? \t#c: d\n  : \t|-\n    - x\n    \u{e9} \n    \tmore\n    - x\n    a: b\n  \n-   #\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}  g:\n  \t<<\n  \n   on\t#c: d\n",
+       "!duplicate syntax unsupported");
+  Case("#\u{d}\n%YAMLi0  #\u{d}\n---\t#c: d\u{d}\ng:  [  , null \u{d}\n  \u{d}\n  \t+7\u{d}\n , {  #\u{d}\n ? : *a   \u{d}\n\u{d}\n   }  ] # c\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("--- # c\u{d}  \"k0\": \t#c: d\u{d}--- - \u{d}  - \"\"\u{d}  -\u{d}  - !!int \u{d}    a: &\u{e9} 2026-12-26 on\u{d}    g:\t'' # c\u{d}    h: \u{d}     ?   a:\t\"  \\\\\" \u{d}          12:30 ?x %x # c\u{d}         !x h :\t'\u{d}          \u{d}  \u{d}          ,'\t#c: d\u{d}     : \t>\u{d}      \tmore\u{d}      \u{d}        \u{d}     f: &x-1 [\u{d}      &a yes\u{d}       ,0o17,+7:a! ...x !\t#c: d\u{d}      , ]\u{d}   # c: - \u{d}...\u{d}",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}\"k0\":  0o17\n---\t#c: d\n  d:  &\u{e9} \"\u{feff}\"\nc:\n-  #\n  ...x +7 =\t#c: d\n*x-1  :  << 1.5\n",
+       "!duplicate syntax unsupported");
+  Case("*a :\t'\\'\n\t\n",
+       "!syntax unsupported");
+  Case("  *a : \u{d}\n  - a: \t>2\u{d}\n    f :\u{d}\n    -\u{d}\n     \t{  #\u{d}\n     '{': no .nan ,  a#b:!<tag:yaml.org,2002:str> no 99999999999999999999}\u{d}\n \u{d}\n    \u{d}\n",
+       "!syntax unsupported");
+  Case("&a !e!str a! # c\u{d}=",
+       "!duplicate syntax unsupported");
+  Case("- >+\u{d}-\u{d} ryes - no # c\u{d}",
+       "[s\"\",s\"ryes - no\"]");
+  Case("{? &a key it's a,b{ q\"q: *b  } # c\n ,? : !!int [{\t#c: d\n  } ,\nx-:\n,\n99999999999999999999 ], :  # c\n\n }\n---\na: > # c\n  \u{e9} \n  '\n   more\n",
+       "!duplicate syntax unsupported");
+  Case("---\u{d}\nd : \u{d}\n  e :\t>-\u{d}\n      \tmore\u{d}\n      \u{d}\n       \u{d}\n    \u{d}\n      a b\u{d}\n \u{d}\n\u{d}\n  ~: \t&b @\u{d}\n  ?  &a: \"k0\" :\t#c: d\u{d}\n# c\u{d}\n     ? # c\u{d}\n     :\t1_000 x-\t#c: d\u{d}\n     ?\u{d}\n     :\u{d}\n     -\u{d}\n   # c: - \u{d}\n         :  &a \"---\t\u{d}\n            \u{7f}\t\u{d}\n          \t\\0\"\u{d}\n         \"k1\": \t#c: d\u{d}\n         '1\\n' : 1. ---x\u{d}\n          a true -x\u{d}\n  :\u{d}\n? \t! False False # c",
+       "!duplicate syntax unsupported");
+  Case("--- # c\n-\n \t!<tag:yaml.org,2002:str> &c >2+\n  # no\n  # no\n  \u{e9} \n  \n-  ? b:\t#c: d\n       - \t'\n  \n        '\n    \n     g: \n   : '\"'']'\t#c: d\n   d : \t'\\'\t#c: d\n- - ']\t\\\u{e9}1'\n\n",
+       "!unsupported");
+  Case("&c e: \u{d}\n- {:x:\u{d}\n , }\u{d}\n-\t#c: d\u{d}\n  !!f- loat &\u{e9} {   }\t#c: d\u{d}\n",
+       "!unsupported");
+  Case("\u{feff}---\n! &b 1.\n +7 =  #\n#\n",
+       "s\"1. +7 =\"");
+  Case(">+\t#c: d\n\n    \n   \n  \tmore\n",
+       "!duplicate syntax unsupported");
+  Case("&a d :\n---\nd: | # c\n\n&\u{e9} \"k1\":\t['\n\t\n \t\"'\n\n ,\t#c: d\n  &a @\n  ,]\n%TAG !e! tag:yaml.org,2002:\n---\n  a:  &\u{e9} [2026-12-26]\t#c: d\n&b \"k1\" :  |\n   \n    \n  a: b\n  # no\n&b  : \t#c: d\n  \"k0\": *b\n? \n- \"---\n \n  \n \t\\U0001F41F\\uD83D\\uDE00\\\n \"\n- *c # c\n\n-\n  - \t%x 0xffffffffffffffffff\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff} :\t#c: d\na#b a!:\n  &\u{e9}\t! e : [~: a,b\n   ]  #\n   :\ng :\t|-  #\n\n  more\n---\nb : \t&b !!set [ 2026-12-26\n\n  , [\n\n ] ,\n ]\n---\n>- # c\n",
+       "!duplicate syntax unsupported");
+  Case("--- --\n",
+       "s--");
+  Case("g :\ta,b\nd : \t#c: d\n    g: !!bool \n    -\n      1\n    e : \n    f:  # c\n     ?   -\t&a -5\n     : >+ # c\n        more\n       '\n       \n   # c: - \n    \"k3\":\ne: # c\n- @\t#c: d\n-  ?\n   ? \t''\n   : http://x/y?z\n   e:\n   -\n    \t[, # c\n     ]\n-  # c\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}!!set &a: '\\\u{7f}- \u{2028}\u{7f}': \n-\n ' \\n: '\n\"k1\"k1\":\n  \"k0\": '\n   \t\n\t\n   \t\n   \\n#'\n\t\n  g: \n  - \t>+\n\n    \n\t\n  '''' : \t#c: d\n    -  @\n    -\n  g:\n\"\" : \t&a ['\n \"\\',{\u{1f41f} : &a: !!seq [ ] , null : , ? 1_000:   }   ]\n\"k3\": \n",
+       "!duplicate syntax unsupported");
+  Case("  !!bool &\u{e9} \"k0\": \n  *a :\n  - \n      g:\n        !!str c: !!set &a '\n         \n\t\n         \u{2028}a,'\n      1e3 a a#b : \n        ?\n          \t.nan\n\n          no\n  f : yes key a:b\n  ?  x-\n  &a| %x: \"'\\\n\n   : ---\\\t\"  #\n\nd:   #\n-\n  \t0o17 no !\n\"\\\\\\uD83D\\uDE00\" : --\t#c: d\n---\n-- .5 -.inf  #\n",
+       "!duplicate syntax unsupported");
+  Case("  b: 1_000\nd:\n  g: \t\"\u{e9} \"\n  a:b a False :  #\n    \t|\n  \n\n    a b\n  ~: &x-1\t!!float null\t#c: d\n\"k2\":   #\n f:\n -\t*a\t#c: d\n - +7 # c\n   # c: - \nd:\t#c: d\n-\t|+2\n \n\n   more\n  \u{e9} \n  '\n\n%YAML 2.0 # c\n---\n@ a#b\n... # c\n",
+       "!duplicate syntax unsupported");
+  Case("\"k0\": ' \n \t'\n&a: \t!!st%72 \"k1\" : ' \n  \n ]\n\n ---b c' # c\n...\n",
+       "{k0=s\" \",k1=s\"\\u000a]\\u000a---b c\"}");
+  Case("   # c: - \n--- h:\n   |\t#c: d\n  \u{e9} \n  a: b\n# c\n",
+       "!duplicate syntax unsupported");
+  Case("key\t#c: d\n",
+       "skey");
+  Case("no key @\u{d}\n",
+       "s\"no key @\"");
+  Case("&b \t!<tag:yaml.org,2002:str> c :  >  #\n\n  '\n!:\t>\n    \u{e9} \n     more\n",
+       "!duplicate syntax unsupported");
+  Case("--- -\u{d}  |\u{d}\u{d}  text\u{d}\u{d}",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}>\n  # no\n  # no\n  # no\n  \n",
+       "s\"# no # no # no\\u000a\"");
+  Case("  f: \t#c: d\n",
+       "{f=null~\"\"}");
+  Case("\u{feff}-  - &c \n     ?  \u{1f41f}\n     :  >\n       - x\n\n x\n\n\n       \u{e9} \n    \n       \tmore\n     d:\n     q\"q: &b   #\n       b:\n         -\t?x\n       f: \n         -\t'\n          \t # x'\n    \n       f:\t#c: d\n         \ta! -x ~\n        \t:x False\n       *a : \"--- \n\t\n         # x#\"  #\n \n-  #\n- &c h: \n#\n   e:  \"\"  #\n\n   c:  *a\t#c: d",
+       "!duplicate syntax unsupported");
+  Case("c:\u{d}\n1_000:\u{d}\n  '\\n': \"\u{d}\n  \u{d}\n     \ta\" # c\u{d}\n  e: &a >2\u{d}\n    \u{d}\n    \u{e9} \u{d}\n    '\u{d}\n\u{d}\n  *a :\u{d}\n      - # c\u{d}\n        c :\t>\u{d}\n          text\u{d}\n\u{d}\n        g: 0o17\u{d}\n        \u{e9} :\u{d}\n   # c: - \u{d}\n          g: \t1e3\u{d}\n      - *a\u{d}\n      -\u{d}\n",
+       "{c=null~\"\",1_000={\"\\\\n\"=s\"\\u000aa\",e=s\"\\u000a\u{e9}  '\\u000a\",\"\\u000a\u{e9}  '\\u000a\"=[{c=s\"text\\u000a\",g=15~0o17,\"\u{e9}\"={g=f408f400000000000~1e3}},s\"\\u000a\u{e9}  '\\u000a\",null~\"\"]}}");
+  Case("g: \n- >\n    - x\n\n    a: b\n-  b: 0x1F .nan <<  #\n- \"k0\":  #\n      a:   #\n&a:  !!bool c:\t{ null: [  ? =\t#c: d\n  , {  }, http://x/y?z:\n \"\"\n\n  \n ], :, \"\n   \t{\n  \n   \" :  }\n...",
+       "!duplicate syntax");
+  Case("-\t#c: d\n   ~ it's no # c\n- [.5  ,http://x/y?z ...x b:''  ,[\t#c: d\n '\"\n\t\n a\"1',\t#c: d\n   '' ] # c\n\n  \t#c: d\n\n ]\t#c: d\n\n- {  }  #\n\t\n",
+       "[s\"~ it's no\",[f3fe0000000000000~\".5\",s\"http://x/y?z ...x b:''\",[s\"\\\"\\u000aa\\\"1\",s\"\"]],{}]")
+END Cases5;
+
+PROCEDURE Cases6(Case, Merge: Check);
+BEGIN
+  Case("---\n-  #\n   .5 # c\n   # c: - \n-\t*a  #\n-  1.5 -5 a#b\n---\t#c: d\nno\n---  #\n[,  ]\t#c: d\n",
+       "!duplicate syntax unsupported");
+  Case("*a  #  c\n...  #\n",
+       "!syntax");
+  Case("  \"k0\": \u{d}\n- *x-1\u{d}\n#\u{d}\n\u{d}\ng: '  \u{d}\n   '  #\u{d}\n#\u{d}\nh:  # c\u{d}\n\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("| # c\n\n b\n",
+       "s\"\\u000ab\\u000a\"");
+  Case("-   #\u{d}\n  f : \u{d}\n    - b:\u{d}\n      - &c \"\t\"\u{d}\n      - \u{d}\n      ?\t*a\t#c: d\u{d}\n      d :  #\u{d}\n\t\u{d}\n        h:\u{d}\n        c : ''  #\u{d}\n \u{d}\n        g: \t= 99999999999999999999\u{d}\n    - \t\"\u{d}\n       \"\u{d}\n   # c: - \u{d}\n",
+       "!syntax unsupported");
+  Case(">  #\u{d}\n",
+       "s\"\"");
+  Case("%x x[1]\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("\u{d}\n : &a *a   #\u{d}\ne:  # c\u{d}\n  -  #\u{d}\n    - 1e3 : \u{d}\n      c: \u{d}\n      -\t! &x-1 \"  \"\u{d}\n      -  #\u{d}\n        \"\\U0001F41F\\\u{d}\n\u{d}\n        \\\"\\\u{d}\n         \\a\" # c\u{d}\n      b:  &a on \u{1f41f}  #\u{d}\n \u{d}\n    - # c\u{d}\n    \u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("#\na: \n- \t#c: d\n  \"k0\": !!seq &a >2  #\n\n  :\n  &b b : False\n",
+       "!syntax");
+  Case("  *c : *a\ng: \t \t>\t#c: d\n     \n    \u{e9} \n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}\t\u{d}c:\u{d}  x[1] +7 a:b: \t#c: d\u{d}  -\u{d}    \u{d}  - +7  #\u{d}  h:\u{d}   # c: - \u{d}  a: @ 012\u{d}...\u{d}",
+       "!duplicate syntax unsupported");
+  Case("---\u{d}\n|0",
+       "!duplicate syntax unsupported");
+  Case("\n---\n",
+       "null~\"\"");
+  Case("! %x http://x/y?z # c\n",
+       "!duplicate syntax unsupported");
+  Case("on\n",
+       "son");
+  Case(">  #\u{d}\n    - x\u{d}\n\u{d}\n     more\u{d}\n",
+       "s\"- x\\u000a\\u000a more\\u000a\"");
+  Case("0xffffffffffffffffff true q\"q\n...\n",
+       "s\"0xffffffffffffffffff true q\\\"q\"");
+  Case("---  #\n99999999999999999999 =  #",
+       "s\"99999999999999999999 =\"");
+  Case("-  b:\t[  ]\n   g: \"\"\n-\t&a -- ~ 0x1F\n\n---\n  &a a:\t0x1F\n",
+       "[{b=[],g=s\"\"},s\"-- ~ 0x1F\"]\u{1e}{a=31~0x1F}");
+  Case("e: &a ''\u{d}\n",
+       "{e=s\"\"}");
+  Case("#\ne: \n  \"k0\": \n  - *x-1\n  -\t|\n     more\n    \tmore\n\n    '\n\n    \u{e9} \n  f : \n   - \"\u{85}\\\n\n      ---  \n  \n    \\u263A\"  \n     x[1]\n   -  |+\n   \n       # no\n        more\n\t\n...\n---\n{  }\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}&\u{e9}\t!!null  : \n %x 0o17:\n b : \t#c: d\n c:\nc : |\n  more\n - x\n text\n#\n2026-12-26: \t'''   # x\"\n   '\t#c: d\nd: '\\n '  #\n",
+       "!duplicate syntax unsupported");
+  Case("- |1 # c\n---\n- \n \n-\n-\n  \t1.5 False\n   # # c: - ",
+       "[s\"\"]\u{1e}[null~\"\",null~\"\",s\"1.5 False\"]");
+  Case("--- # \t*b\t#c: d\u{d} \u{d}",
+       "null~\"\"");
+  Case("f: 1. \u{e9}\nh: \t#c: d\n -\n \n   b: '{' # c\n   @:\n#\n   - &x {\":x\":\n     \n     }  #\n   -\t\"\\\\\" # c\n   - \"  \n\n      \"\n   c:\n     ?  \"k0\":\n\t\n     :  \"\\\n      \\\"\u{85}\\\\1\"\t#c: d\n\t\n -\t'\u{2028}'\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}: \n  g : &a \n#\n",
+       "{\"\"={g=null~\"\"}}");
+  Case("%TAG !! !x  #\n---  #\nkey # c\n",
+       "skey");
+  Case("[\u{d}\u{d}  &c {  -x 2026-12-26 a#b # c\u{d} ,? :\u{d}1.5 ~ ,  #\u{d}  } , \"\u{1f41f}\":  , &a 1e3 2026-12-26  ]\u{d}--- &\u{e9} *x-1 : &b  # c\u{d}e:\t#c: d\u{d}  \"  \" : \u{d}    -  ! \"\"\t#c: d\u{d}    -  - it's :x it's\u{d}       -\u{d}    - --  #\u{d}  c : &b   #\u{d}    -\ton # c\u{d} \u{d}h: \u{d}-\t''  \u{d} a,b\u{d}- true\u{d}- - \t#c: d\u{d}    - &c |1+\u{d}    - \t#c: d\u{d}      - &a \"\u{d}  \u{d}       : \\/\t\u{d}         ---\"\u{d} \u{d}    -\t|+ # c\u{d}\u{d}\u{d}      # no\u{d}      # no\u{d} \u{d}... # c\u{d}---  #\u{d}true http://x/y?z 1_000\u{d}",
+       "!duplicate syntax unsupported");
+  Case("|\n  # no\n  text\n",
+       "s\"# no\\u000atext\\u000a\"");
+  Case("  e: \u{d}-\t#c: d\u{d}   \t- # c\u{d}---  #\u{d}  *a  :  # c\u{d}   # c: - \u{d}  f :  |+1  #\u{d}   '\u{d}   \tmore\u{d}\t\u{d}",
+       "!duplicate syntax unsupported");
+  Case("c: \"\u{7f} \"\n...  #\n",
+       "{c=s\"\\u007f \"}");
+  Case("!!int g:\t<< ---x\t#c: d\nf :  '\"\n ' # c\nb: \t:x  \n   it's\n",
+       "!syntax");
+  Case("\u{feff}!!seq  :  # c\n  &a: \"k,\":\t#c: d\n  c: \n  -\ta! # c\n  0xf0xffffffffffffffffff: \t'b c\\n'\n  ?   #\n  -\n# c\na:  ---x << -5  #\n---\nkey q\"q 1\n...\n--- -\n",
+       "!duplicate syntax unsupported");
+  Case("%TAG !! !x\u{d}---\t#c: d\u{d}[  #\u{d} *b   , # c\u{d}*bc\u{d}*b \u{d}\u{d}\u{d} ]\u{d}M",
+       "!duplicate syntax unsupported");
+  Case("    \n+7: !!null \n    h:\n \n    &a: e : &c null 0xffffffffffffffffff\n    e :\n \n    - -x\t#c: d\n&a: h:\n  a :\n     b\n  : \t'  \n     - \n\t\n   {\u{85}'  #\n  c:\n   >+\n    # no\nit's: \t99999999999999999999\n",
+       "!duplicate syntax");
+  Case("f : &c !!set \t#c: d\u{d}\na: !!str &a: |\u{d}\n    \u{d}\n!!st%72 d: a:b -.inf ...x # c\u{d}\nd:\u{d}\n---\t#c: d\u{d}\n! &x-1 g:  #\u{d}\n \u{d}\n---\t#c: d\u{d}\n>1\u{d}\n \u{e9} \u{d}\n a b\u{d}\n # no\u{d}\n",
+       "!duplicate unsupported");
+  Case("\u{feff}--- -.inf 0xffffffffffffffffff %x\n",
+       "s\"-.inf 0xffffffffffffffffff %x\"");
+  Case("  g : &a on  #\u{d}\n...x : >+ # c\u{d}\n  a b\u{d}\n  \u{d}\n  \u{d}\n \u{d}\n  a: b\u{d}\n  a: b\u{d}\n-\t#c: d\u{d}\n  - \t'' # c\u{d}\n--- # c\u{d}\n|- # c\u{d}\n\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("|- # c\n",
+       "s\"\"");
+  Case("%TAG ! tag:yaml.org,2002:\t#c: d\n---\t#c: d\n: \n  -  # c\n  - \t\"\\U0001F41F\\a\\\n     \\\n\n   1\"\n  - \"k0\":   #\n     \"k0\" : ''  #\n    !x 1.:\t[\n\n     {'b c': *c \n       ,  \"c\": {,\n     }  ,  ? 0o17: {\n       12:30: <<  , -5:*b , .5\n      \t0x1F:'\\n\"\\n  \n\n     a' ,  }\n       } ,  +7 ,  '': \t#c: d\n      ]\t#c: d\n    &a b: !!map \n    ?\n       > # c\n      # no\n      '\n\t\n\t\na,b -5 =: b\t#c: d\nh: \t'\\n\t\n\n ]---\"'\n",
+       "!duplicate syntax unsupported");
+  Case(" \u{d}  -\t99999999999999999999\u{d}",
+       "[big~99999999999999999999]");
+  Case("\u{feff}---\u{d}h : \"\\\u{d} \u{2028}\"\t#c: d\u{d}d:  !!str --\u{d}\t\u{d}g:\u{d}-  \u{1f41f}\u{d}# c\u{d}f: a:b 12:30\u{d}",
+       "{h=s\"\\u2028\",d=s--,g=[s\"\u{1f41f}\"],f=s\"a:b 12:30\"}");
+  Case("\u{feff}# c\n>+\n'\na: b\n\u{e9}| \n    \n",
+       "s\"' a: b \u{e9}| \\u000a    \\u000a\"");
+  Case("yes\u{d}...  #\u{d}",
+       "syes");
+  Case("[ ]\t#c: d\n---\n  a: \t#c: d\n#\n    - *x-1\n    -\n      \"\\_\"\nc: \tkey b a\n# c\na: !!bool a,b\t#c: d\n? !!int &a q\"q -x -.inf\n: ! &\u{e9} &\u{e9} '\t\n \n \u{7f}'\t#c: d\n--- - >\t#c: d\n  \u{e9} \n  \n",
+       "!duplicate syntax unsupported");
+  Case("? \u{d}: \t[  {  #\u{d}   \"-x\": *a ,\u{d}\u{d} 2026-12-26:   ,\u{d}\u{d} ? *b :\u{d} {'''\"': true  #\u{d}\u{d}   ,\"-\": &b 'a' # c\u{d}\u{d}  ,\"x-\":\u{d} yes} \u{d}  },: -x = ,&c [[\u{d} \"no\":\u{d} it's\u{d}\u{d}  ,\"\u{d} \t # x  \u{d}  \u{d}   \t\u{d}\t\u{d}   \\f\"  ,&a: 12:30 ,]\t#c: d\u{d}   ,  12:30 no ]  #\u{d}   \u{d}\u{d}  ] # c\u{d}f:  \"\"  #\u{d}\"k2\" : \u{d}- *b  #\u{d}a : \t&a: *c \u{d}",
+       "!duplicate syntax unsupported");
+  Case("a :  # c\n  \"k0\":\t|-\n    text\n    a: b\n  g: \"\\q\n  \n   \"\n",
+       "!duplicate syntax unsupported");
+  Case("--- ?\t! 0x1F\t#c: d\u{d}\ne: \t'1#'\u{d}\nd: # c\u{d}\n  \t&b x[1]\u{d}\nh: >2\t#c: d\u{d}\n  \u{d}\n---\u{d}\n- >1  #\u{d}\n \tmore\u{d}\n \tmore\u{d}\n--- ?  1.5 1\u{d}\ng: \u{d}\n\u{d}\nf: \t1_000  #\u{d}\na :  {12:30 : *a   ,? : *a ,, }  #\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("|-\na: b\n# no\n more\n  \n\n\n",
+       "s\"a: b\\u000a# no\\u000a more\\u000a  \"");
+  Case("---\u{d}\n*b  :  &b '---' # c\u{d}\n---\u{d}\ng : # c\u{d}\n  a:\t\" = :\u{d}\n    |+\u{d}\n    a b\u{d}\n    '\u{d}\n    # no\u{d}\n    \tmore\u{d}\n    a b\u{d}\n    '\u{d}\n  \"\t \\e\": |+\u{d}\n\u{d}\n\u{d}\n\u{d}\n",
+       "!duplicate syntax unsupported")
+END Cases6;
+
+PROCEDURE Cases7(Case, Merge: Check);
+BEGIN
+  Case("%YAML 1.2\u{d}---\u{d}- !!set \u{d}    b :\t&a !!seq ''\u{d}     x-\u{d}#\u{d}...\u{d}---\u{d}yes http://x/y?z\u{d}...\t#c: d\u{d}--- h: .5 true\u{d}",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}---\t#c: d\n\"k0\": >+\nd:\t#c: d\n   |+\n  \u{e9} \n  - x\n  text\n  a b\n   # c: - \nd: *a\n",
+       "!duplicate syntax");
+  Case("\u{feff}|-\u{d}\n  \u{d}\n  \u{e9} \u{d}\n",
+       "s\"\\u000a\u{e9} \"");
+  Case("-\u{d}- ''\u{d}- \"k0\" :\t#c: d\u{d}   # c: - \u{d}      &\u{e9}\t!!st%72c72c : \t1.  #\u{d}# c\u{d}",
+       "!unsupported");
+  Case("?  &\u{e9} |+  #\n    a b\n    \u{e9} \n    '\n    \tmore\n: *a  :  #\n   # c: - \na:\n&a:  : a! %x # c\n",
+       "!syntax unsupported");
+  Case("\u{feff}- ---x\n---\n{ \n  }\n",
+       "[s---x]\u{1e}{}");
+  Case(">\u{d}\n\n\tmore\u{d}\n- x\u{d}\n\u{e9} \u{d}\n  \u{d}\n--- c: -.inf # c\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("\"B:\t#c: d\nb :  {  - : } # c\n",
+       "!duplicate syntax unsupported");
+  Case("!x-",
+       "!unsupported");
+  Case("?\n >\n  text\n  text\n  \tmore\n:   b: { 0x1F,\u{1f41f}: \"1---\"  }\n?  key\n:  # c\nc :\n   q\"q\t#c: d\n \n",
+       "{\"text text\\u000a\\u0009more\\u000a\"={b={0x1F=null~\"\",\"\u{1f41f}\"=s1---}},key=null~\"\",c=s\"q\\\"q\"}");
+  Case("@ a#b %x\n...\n---\t#c: d\na!\t#c: d\n",
+       "!duplicate syntax unsupported");
+  Case("%YAML 1.2\u{d}\n---\t\n...\n#c: d\u{d}\n[ ,  ]\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}|4 # c\u{d}\n\u{d}\n,    a: b\u{d}\n\u{d}\n     more\u{d}\n--- ?  -  &a a : \u{d}\n      - *a  #\u{d}\n      - '\u{d}\n       '\u{d}\n      - \u{d}\n        -\u{d}\n        - <<  \u{d}\n\t         .5\u{d}\n \u{d}\n        - \t---x  #\u{d}\n: >1\u{d}\n\u{d}\n \u{e9} \u{d}\n\u{d}\n  more\u{d}\n \u{d}\n \u{d}\n---  #\u{d}\n-\u{d}\n |2\u{d}\n  \tmore\u{d}\n  \u{d}\n\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("-  #\u{d}\n  d: \"\\uD83D\\uDE00\\P\" # c\u{d}\n  ...x: &a >- # c\u{d}\n     more\u{d}\n    text\u{d}\n#\u{d}\n  b :\u{d}\n   a#b\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}&c [ [  [ '\n',\n 1: =\n  ,\n \"\t\",  ]  , 012  ] # c\n ,]  #\n",
+       "[[[s\" \",{1=s\"=\"},s\"\\u0009\"],12~012]]");
+  Case("  \"k0\":\t#c: d\n  - # c\n     -.inf # c\nb : !!int &x-1 \"\u{e9}\\e\\x41a,\" # c\n",
+       "!duplicate syntax unsupported");
+  Case("e:\u{d}\n",
+       "{e=null~\"\"}");
+  Case("|+ # c\n text\n\n",
+       "s\"text\\u000a\\u000a\"");
+  Case("  - \u{d}\n  { a : *x-1\u{d}\n    \u{d}\n- \" # x\"  #\u{d}\n",
+       "!duplicate syntax unsupported");
+  Case("e:\t#c: d\u{d}\n#\u{d}\n...\u{d}\n",
+       "{e=null~\"\"}");
+  Case("  - http://x/y?z\t#c: d\n- \t{\n\n }\t#c: d\n- # c\n \t{\n   , }\n...\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}*a   #\u{d}",
+       "!syntax");
+  Case("%TAG ! tag:yaml.org,2002:\n---\t#c: d\n[{   }, ?x null 2026-12-26 \n\n  ]\t#c: d\n--- # c\n-  ?  #\n     '\n\n     #\"  \n    \"' # c\n   :\t---x\n   !!seq &b \"k1\" : '\\n'\t#c: d\n",
+       "!syntax");
+  Case("\u{feff}\t\nf: \n    &c d :   #\n        &a: http://x/y?z a:b http://x/y?z: \n         ? -.inf -5\n         : |-\n\n           text\n\n           \n    e: \n    h: a!\n \nd :  #\n--- { ? \u{e9}:\n # c\n  ,<< ,? \"c\" , # c\n }\n",
+       "!unsupported");
+  Case("- g: # c\n      &a a:b 1: \"\"\n",
+       "[{g={\"a:b 1\"=s\"\"}}]");
+  Case("\u{feff}g: \t*x-1\nf:\n \t\"\\\n\n   b c\n\n \"\t#c: d\n\"\\ud83d\\uD83D\\uDE00\" : \n  dq: ' \n\t\n   \\n{\t\n   \t\\' # c\n  c :\t*x-1\t#c: d\n  g: a:b -x\n   99999999999999999999\n  0o17 yes:\n      -  #\n        |-\n          a b\n          a: b\n           more\n\n          '\n          a: b\n:  [ \"\\v\n  \\\n   - \\\n \"  ]\t#c: d\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}-  *a\n-\n   0F\n",
+       "!syntax");
+  Case("    \n  -\n \"]\\/\\n\\0 \"\n\t\n",
+       "!duplicate syntax unsupported");
+  Case("- \t---x\n--- =\n",
+       "[s---x]\u{1e}s\"=\"");
+  Case("'\"'\t#c: ",
+       "s\"\\\"\"");
+  Case("  - # c\u{d}\n   99999999999999999999\u{d}\n",
+       "[big~99999999999999999999]");
+  Case("  1.5 a#b: \t*a # c\ng: \" \"\"\nb: # c\n- \n  - - -\n   # c: - \n      -  &x-1 ...x - it's\n- !!seq &\u{e9} a:b .5 \u{e9}\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}f:  |\nf: \n  e : \n  -  \"k0\": \n       *b :  #\n       c : ?x a\n       g: !!null ''\n       g :\n        \t&c !!st%72 :x 1_000 .nan\t#c: d\n  -\n \n  - - \" # x\"\t#c: d\n  a:  #\n    f :\n  b:\n     \t99999999999999999999\n  &a \t!e!str e:\t\u{e9}\n\n\"k2\" : &a \n#\n",
+       "!duplicate syntax unsupported");
+  Case("~\n--- # c\n---\ne: !!st%72 &\u{e9} {\u{d} <<:\n [  &\u{e9} { 12:30:   },  1 ]  #\n  ,  #\n ? \"-x\":{\n  }\n  }\na\na : \t\"\"\t#c: d\n? \t[\n  ]\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff}  f:\t{  a:b : *b \n\n}\na: on a,b\n \ne: \t.5\n\"k3\": |+\n",
+       "!duplicate syntax unsupported");
+  Case("!!map *a : \u{d}  -\u{d} \u{d}    b: 99999999999999999999 2026-12-26 it's\u{d}    e: # c\u{d}     \tnull # c\u{d}  - \t\"\u{d}\t\u{d}   \"\u{d}",
+       "!duplicate syntax unsupported");
+  Case("c: &a 1e3 # c\u{d}...\u{d}",
+       "{c=f408f400000000000~1e3}");
+  Case("c: *b",
+       "!syntax");
+  Case("\u{feff}\"k0\":  #\n  \t\"\\\n  \n  \t  \n \n \t\"\t#c: d\nc: '\ta\n '\n \n +7\na: &a {,}\n\"k3\" :  &b \n -\n   &c h:\t#c: d\n     g :  #\n#\n \n...\t#c: d\n",
+       "!duplicate syntax unsupported");
+  Case("\u{feff} \n--- {\"\\P  \n\": { *b {  #\n\n...x:   ,\n? yes 2026-12-26: *b  ,\n? 1e3:+7 0x1F a\n\n  \n  }  #\n  ,x- :   } ,? \"\\\n\n\n\n\":[...x\n   ]}\n",
+       "!duplicate syntax unsupported");
+  Case(">+\t#c: d\n---\ne: '\"\u{e9}'\n\"\u{e9}'\n - q\"q :x\n'",
+       "!duplicate syntax unsupported");
+  Case("f:\u{d}   \t'\\n#\u{7f}\\\u{7f}'\t#c: d\u{d}...  #",
+       "{f=s\"\\\\n#\\u007f\\\\\\u007f\"}");
+  Case("\u{d}\"k0\": &a \"\\\u{d}\u{d} \"  #\u{d}",
+       "{k0=s\"\\u000a\"}");
+  Case("|-\t#c: d\u{d}\n\u{e9} \u{d}\n more\u{d}\n \u{d}\ntext\u{d}\n- x\u{d}\n\u{d}\n",
+       "s\"\u{e9} \\u000a more\\u000a \\u000atext\\u000a- x\"");
+  Case(" \n-  #\n...  #\n---\t#c: d\na: a,b 12:30 q\"q\n\n...\n--- 0o17\n",
+       "[null~\"\"]\u{1e}{a=s\"a,b 12:30 q\\\"q\"}\u{1e}15~0o17");
+  Case("\t\u{d}\n1_000  #\u{d}\n",
+       "s1_000");
+  Case("\u{feff}- '\t\n\n \n\n \t,\\n\u{7f}'\n- # c\n",
+       "[s\"\\u000a\\u000a\\u000a,\\\\n\\u007f\",null~\"\"]");
+  Case("\u{d}%YAML 1.1\u{d}---\u{d}- ! \u{d}-\t#c: d\u{d}",
+       "[s\"\",null~\"\"]");
+  Case(">\u{d}    - x|\n\u{d}    '\u{d}    \u{d}--- ~  #\u{d}",
+       "s\"- x|\\u000a'\\u000a\"\u{1e}null~\"~\"");
+  Case("\u{feff}Kn\u{d}",
+       "sKn")
+END Cases7;
+
+PROCEDURE Cases8(Case, Merge: Check);
+BEGIN
+  Case("%FOO bar baz\u{d}\n---\u{d}\n-.-.inf\u{d}\n",
+       "s\"-.-.inf\"");
+  Case("-  a!\t#c: d\n-\n--- # c\n:x a\t#c: d\n",
+       "[s\"a!\",null~\"\"]\u{1e}s\":x a\"");
+  Case("\u{feff}e: \t>\t#c: d\n    '\n    \n     more\n    '\n    - x\n    \tmore\n...  #\n---\n- # c\n   '\"\"\t#---'",
+       "{e=s\"'\\u000a\\u000a more\\u000a' - x\\u000a\\u0009more\\u000a\"}\u{1e}[s\"\\\"\\\"\\u0009#---\"]");
+  Case("x-\n",
+       "sx-");
+  Case("\u{feff}&\u{e9} '  \n\n \" \"'  #\n",
+       "s\"\\u000a\\\" \\\"\"");
+  Case("\u{feff} \n-   #\n c: \ta! a,b # c\n\n",
+       "[{c=s\"a! a,b\"}]");
+  Case("|\n\tmore\n'\n--- # c\n|-\n\n\n---  #\n  &c c: \"\"\n",
+       "s\"\\u0009more\\u000a'\\u000a\"\u{1e}s\"\"\u{1e}{c=s\"\"}");
+  Case("# &a c\u{d}\nd : \ta,b it's  #\u{d}\n...\t#c: d\u{d}\n---\t#c: d\u{d}\n|-\u{d}\n '\u{d}\n - x\u{d}\n--- # c\u{d}\n012: &a \"\\\u{d}\n  \"\t#c: d\u{d}\nh : '  \t'\u{d}\na:\u{d}\n  \"k0\": &\u{e9} http://x/y?z b\u{d}\n# c\u{d}\n",
+       "{d=s\"a,b it's\"}\u{1e}s\"'\\u000a- x\"\u{1e}{012=s\"\",h=s\"  \\u0009\",a={k0=s\"http://x/y?z b\"}}");
+  Case("\u{feff}it's 1.5",
+       "s\"it's 1.5\"");
+  Case("q\"q\t#c: d\n",
+       "s\"q\\\"q\"");
+  Case("\t\nttrue a! \u{1f41f}",
+       "s\"ttrue a! \u{1f41f}\"");
+  Case("---\u{d}{ 99999999999999999999: a!}\u{d}... # c\u{d}",
+       "{99999999999999999999=s\"a!\"}");
+  Case("  -\t&x!float -5 # c\u{d}\n",
+       "[-5~-5]");
+  Case("%TAG !e! tag:yaml.org,2002:\t#c: d\n---\n",
+       "null~\"\"");
+  Case("'- ':\nd :\n\n  - -  &a '---'\n    - \n  -  99999999999999999999",
+       "{\"- \"=null~\"\",d=[[s---,null~\"\"],big~99999999999999999999]}");
+  Case("a : \n' # x{a': << 1.5 # c\n1.:\n",
+       "{a=null~\"\",\" # x{a\"=s\"<< 1.5\",\"1.\"=null~\"\"}");
+  Case("\u{e9}\u{d}\n...  #e\n",
+       "s\"\u{e9}\"");
+  Case("\t\nc:  1e3 1. a,b  #\n#\n",
+       "{c=s\"1e3 1. a,b\"}");
+  Case("\u{feff}-\u{d}    \u{d}  g: \t\"\"\u{d}  &x-1\t! null = b :\t#c: d\u{d}    : \u{d}    - \t&a x- a\t#c: d\u{d}    -  - q\"q 1e3\u{d}    f:\u{d}       |  #\u{d}      a b\u{d}      '\u{d}       more\u{d}      - x\u{d}\u{d}\u{d}    g : '  \u{d}       \t\u{85}''\u{d}     \u{d}\t\u{d}     ' # c\u{d}",
+       "[{g=s\"\",\"null = b\"={\"\"=[s\"x- a\",[s\"q\\\"q 1e3\"]],f=s\"a b\\u000a'\\u000a more\\u000a- x\\u000a\",g=s\" \\u0085'\\u000a\\u000a\"}}]");
+  Case("\n&\u{e9} yes\n",
+       "syes");
+  Case("---\n=\n",
+       "s\"=\"");
+  Case("? |\t#c: d\u{d}\n    \u{d}\n\u{d}\n    \u{d}\n    - x\u{d}\n      more\u{d}\n      # no\u{d}\n",
+       "{\"\\u000a\\u000a\\u000a- x\\u000a  more\\u000a  # no\\u000a\"=null~\"\"}");
+  Case("-  -  ...x  #\u{d}",
+       "[[s\"...x\"]]");
+  Case(">\t#c: d\n\u{e9} \n\tmore\n\tmore",
+       "s\"\u{e9} \\u000a\\u0009more\\u000a\\u0009more\"");
+  Case("\t\n%FOO bar baz  #\n---\t#c: d\n- \t#c: d\n - |-\t#c: d\n   \n   \n     \n - \t\"\\v\n  \n  \t\\a\"\n---\n>1  #\n--- >  #\n",
+       "[[s\"\",s\"\\u000b\\u000a\\u0007\"]]\u{1e}s\"\"\u{1e}s\"\"");
+  Case("h: \t!!str ''''\ne: False null x[1]\n",
+       "{h=s\"'\",e=s\"False null x[1]\"}");
+  Case("- {\n   }\t#c: d\n-   #\n  - -\n      \t:x a#b .nan\n  -\n   \t|+\n\n   text\n \n\n",
+       "[{},[[s\":x a#b .nan\"],s\"\\u000atext\\u000a\\u000a\\u000a\"]]");
+  Case("- a,b q\"q\n  0x1F\n- |\t#c: d\n\n - x\n \u{e9} \n- '\"#'\n",
+       "[s\"a,b q\\\"q 0x1F\",s\"\\u000a- x\\u000a\u{e9} \\u000a\",s\"\\\"#\"]");
+  Case("0x1F\t#c: d\n",
+       "31~0x1F");
+  Case("\u{feff}?  &b \"\u{e9}\"\u{d}\n:\u{d}\nno -:  #\u{d}\n  -\u{d}\n   \t\"  '\\L#\u{d}\n\u{d}\n   \"\u{d}\nb: &b yes on q\"q\u{d}\n",
+       "{\"\u{e9}\"=null~\"\",\"no -\"=[s\"  '\\u2028#\\u000a\"],b=s\"yes on q\\\"q\"}");
+  Case("---\nO-\ntext\n'\n\u{e9} \n\u{e9} \n",
+       "s\"O- text ' \u{e9} \u{e9}\"");
+  Case("%YAML 1.2\n---\n  g:\n...\n",
+       "{g=null~\"\"}");
+  Case("  - \t&b >+ # c\n",
+       "[s\"\"]");
+  Case(">+\n  '\n  # no\n  \u{e9} \n  a : b\n  \tmore\n  \tmore",
+       "s\"' # no \u{e9}  a : b\\u000a\\u0009more\\u000a\\u0009more\"");
+  Case("\u{feff}<< 0x1F a!  #\n",
+       "s\"<< 0x1F a!\"");
+  Case("|\n'\na: b\n",
+       "s\"'\\u000aa: b\\u000a\"");
+  Case("\u{feff}c -x # c\u{d}\n---\t#c: d\u{d}\n  .5R   \tFalse\u{d}\n",
+       "s\"c -x\"\u{1e}s\".5R   \\u0009False\"");
+  Case(">\u{d}\n'\u{d}\n\u{d}\n\u{d}\na b\u{d}\n...\u{d}\n\u{85}",
+       "s\"'\\u000a\\u000aa b\\u000a\"\u{1e}s\"\\u0085\"");
+  Case("- \t>+\n- ''  #",
+       "[s\"\",s\"\"]");
+  Case("2026-12-26\n\n...x\n--- # c\nc: \nb: 12:30 -.inf 1\t#c: d\n---\n|-\n\n more\n \n\n",
+       "s\"2026-12-26\\u000a...x\"\u{1e}{c=null~\"\",b=s\"12:30 -.inf 1\"}\u{1e}s\"\\u000amore\"");
+  Case("# c\n--- null 0 no a ...x\n",
+       "s\"null 0 no a ...x\"");
+  Case("!<tag:yaml.org,2002:str> &a h :\u{d}\n#\u{d}\n",
+       "{h=null~\"\"}");
+  Case(" \n- \t#c: d\n#\n    ? \n    : \"  \n  \n     \t\n       \" # c\n",
+       "[{\"\"=s\"\\u000a\\u000a\"}]");
+  Case("\u{feff}|2\n   more\n   \n",
+       "s\" more\\u000a \\u000a\"");
+  Case("---\u{d}\n...x\t#}c: d\u{d}\n",
+       "s\"...x\"");
+  Case("|-\u{d}\ntext\u{d}\n  \u{d}\n \u{d}\n",
+       "s\"text\\u000a  \\u000a \"");
+  Case("# c\n>\t#c: d\n  \u{e9} \n  \tmore\n",
+       "s\"\u{e9} \\u000a\\u0009more\\u000a\"");
+  Case("\u{d}\n---\u{d}\ne: #?c\u{d}\n  \t': '  #\u{d}\n# c\u{d}\n",
+       "{e=s\": \"}");
+  Case("%YAML 1.1\t#c: d\n--- # c\n&a f: # c\nh:\t999999\n---\n99999999: 999999 # c\nc :\n...\n",
+       "{f=null~\"\",h=999999~999999}\u{1e}{99999999=999999~999999,c=null~\"\"}");
+  Case("-  #\u{d}",
+       "[null~\"\"]")
+END Cases8;
+
+PROCEDURE Cases9(Case, Merge: Check);
+BEGIN
+  Case(">  #\u{d}\n",
+       "s\"\"");
+  Case("# c\u{d}\n-\t\"\"\u{d}\n...",
+       "[s\"\"]");
+  Case("|-  #\n- x\n more\n\n\n,",
+       "s\"- x\\u000a more\\u000a\\u000a\\u000a,\"");
+  Case("|\n    text\n    \n    \tmore\n     more\n",
+       "s\"text\\u000a\\u000a\\u0009more\\u000a more\\u000a\"");
+  Case("012\n",
+       "12~012");
+  Case("- \t''  #\n- 12:3O",
+       "[s\"\",s\"12:3O\"]");
+  Case("# c\ne: \n    h:\n",
+       "{e={h=null~\"\"}}");
+  Case("- |-\t#c: d\u{d}    a b\u{d}     >\u{d}",
+       "[s\"a b\\u000a >\"]");
+  Case("&b d::  #\u{d}-\ton on\u{d}-\t\" a\"  #\u{d}-\u{d}  \t| # c\u{d}    \tmore\u{d}h:\t'\t'\u{d}yes -5 %x: q\"q @\u{d}",
+       "{\"d:\"=[s\"on on\",s\" a\",s\"\\u0009more\\u000a\"],h=s\"\\u0009\",\"yes -5 %x\"=s\"q\\\"q @\"}");
+  Case("1. a:b # c\n",
+       "s\"1. a:b\"");
+  Case("    \u{d}\n'\t\u{d}\n\t\u{d}\n\u{e9}' # c\u{d}\n...\t#c: d\u{d}\n",
+       "s\"\\u000a\u{e9}\"");
+  Case("key\u{d}---  #\u{d}\u{e9} # c\u{d}",
+       "skey\u{1e}s\"\u{e9}\"");
+  Case("\u{feff}!<tag:yaml.org,2002:str> &b http://x/y?z\n",
+       "s\"http://x/y?z\"");
+  Case("|\n\n\n - x",
+       "s\"\\u000a\\u000a- x\"");
+  Case("%YAML 1.1\n--- # c\n&a h:   #\n    -",
+       "{h=[null~\"\"]}");
+  Case("a : \n---  #\n{?x: , 1. : { yes : \"\\ \", q\"q : '\n  \n' # c\n},  }\n...\n---\n<< 12:30 2026-12-26\n",
+       "{a=null~\"\"}\u{1e}{\"?x\"=null~\"\",\"1.\"={yes=s\" \",\"q\\\"q\"=s\"\\u000a\"}}\u{1e}s\"<< 12:30 2026-12-26\"");
+  Case("\u{feff}--:\u{d}\n#\u{d}\n",
+       "{--=null~\"\"}");
+  Case("x1F it's c\n",
+       "s\"x1F it's c\"");
+  Case("1_000:\n   0x1F +7 # c\n",
+       "{1_000=s\"0x1F +7\"}");
+  Case("\t\u{d}\n12:30 x-\t#c: d\u{d}\n",
+       "s\"12:30 x-\"");
+  Case("b\u{d}...\t#c: d\u{d}",
+       "sb");
+  Case("\u{feff}  c:\n   \u{e9}\n--- > # c\n'\n---\n{  }\n",
+       "{c=s\"\u{e9}\"}\u{1e}s\"'\\u000a\"\u{1e}{}");
+  Case("--\n...\n- [\n\n  &b [ ]  ]\n",
+       "s--\u{1e}[[[]]]");
+  Case("e: &x-1   #\u{d}-  b: |+\t#c: d\u{d}    text\u{d}\u{d}    \tmore\u{d}   b a! 0x1F: \": \\\u{d}\u{d}    -  # x\u{d}    \"\u{d}",
+       "{e=[{b=s\"text\\u000a\\u000a\\u0009more\\u000a\",\"b a! 0x1F\"=s\": \\u000a-  # x \"}]}");
+  Case("~ 0xffffffffffffffffff\n",
+       "s\"~ 0xffffffffffffffffff\"");
+  Case("    \u{d}\n-\u{d}\n...\u{d}\n",
+       "[null~\"\"]");
+  Case("f :  #\nd:  |1\n \u{e9} \n '\n text\n\na : False key\n",
+       "{f=null~\"\",d=s\"\u{e9} \\u000a'\\u000atext\\u000a\",a=s\"False key\"}");
+  Case("#\u{d}\n|1\u{d}\n text\u{d}\n\u{d}\n \u{d}\n  more\u{d}\n \tmore\u{d}\n   \u{d}\n---\t#c: d\u{d}\n...\u{d}\n---\u{d}\n?x\u{d}\n",
+       "s\"text\\u000a\\u000a\\u000a more\\u000a\\u0009more\\u000a  \\u000a\"\u{1e}null~\"\"\u{1e}s\"?x\"");
+  Case("e:\n    b:  {? b:it's\n        }\n",
+       "{e={b={\"b:it's\"=null~\"\"}}}");
+  Case("+7\t#c: d\u{d}---\t#c: d\u{d}{? : it's  \t#\u{d}}\u{d}--- # c\u{d}",
+       "7~\"+7\"\u{1e}{\"\"=s\"it's\"}\u{1e}null~\"\"");
+  Case("1  #\u{d}",
+       "1~1");
+  Case("?---\n...\n",
+       "s\"?---\"");
+  Case("--- {? 012:   } # c\u{d}",
+       "{012=null~\"\"}");
+  Case("q\"q\u{d}\n\u{d}\n",
+       "s\"q\\\"q\"");
+  Case("a:\n\t\n  - {  ? b: }\n \ng :\n  - >-\n  - &a:  !!str |2  #\n    text\n    - x\n  - >-\n\n   text\n   - x\n   \tmore\n   \tmore\n\nb: &c { &b true .5 1.5   # c\n   }\n",
+       "{a=[{b=null~\"\"}],g=[s\"\",s\"text\\u000a- x\\u000a\",s\"\\u000atext - x\\u000a\\u0009more\\u000a\\u0009more\"],b={\"true .5 1.5\"=null~\"\"}}");
+  Case("\t\n|+1\t#c: d\n\n  more\n\n",
+       "s\"\\u000a more\\u000a\\u000a\"");
+  Case(">+\u{d}\u{d}  a b\u{d}  a |\u{d}  '\u{d}  '\u{d}\u{d}",
+       "s\"\\u000aa b a | ' '\\u000a\\u000a\"");
+  Case("%YAML 1.2\t#c: d\n---\n&a {   : [ 0xffffffffffffffffff ,  a,b ,  [q\"q 0x1F .nan] ]}\n...\n",
+       "{\"\"=[big~0xffffffffffffffffff,sa,sb,[s\"q\\\"q 0x1F .nan\"]]}");
+  Case("---\nb .5 key  #\n",
+       "s\"b .5 key\"");
+  Case("\u{feff}|  #\u{d}\tmore\u{d} m\u{d}--- >-\u{d}a b\u{d}\u{d} more\u{d}\tmore\u{d}",
+       "s\"\\u0009more\\u000a m\\u000a\"\u{1e}s\"a b\\u000a\\u000a more\\u000a\\u0009more\"");
+  Case("\u{feff}--- # c\u{d}\nd:  '1\"\u{2028}  \u{d}\n '\t#c: d\u{d}\n",
+       "{d=s\"1\\\"\\u2028 \"}");
+  Case("a! %x noZ",
+       "s\"a! %x noZ\"");
+  Case("x- a\n",
+       "s\"x- a\"");
+  Case("- \"---\" # c\n",
+       "[s---]");
+  Case("---\n|\t#c: d\n more\n\n",
+       "s\"more\\u000a\"");
+  Case("\u{feff}:\n    - \n        e: ''':   ''\n         '\n        a:  #\n         >+1  #\n\n\na: ?x\n\nh:  # c\nb : |+\n  '\n   more\n  a b\n  \tmore\n#\n---  #\n- 2026-12-26 0x1F # c\n",
+       "{\"\"=[{e=s\"':   ' \",a=s\"\\u000a\\u000a\"}],a=s\"?x\",h=null~\"\",b=s\"'\\u000a more\\u000aa b\\u000a\\u0009more\\u000a\"}\u{1e}[s\"2026-12-26 0x1F\"]");
+  Case(" \n---\n+7\n",
+       "7~\"+7\"");
+  Case("\u{feff}>+  #\n  \u{e9} \n  \n\n  \u{e9} \n",
+       "s\"\u{e9} \\u000a\\u000a\u{e9} \\u000a\"");
+  Case("-   #\n - >-4\t#c: d\n     \n\n     a: b\n\n",
+       "[[s\"\\u000a\\u000aa: b\"]]");
+  Case("[\n {\n '\n  ': \n}  ,\"\\N \u{2028}# \"\n\n ]\n---\n",
+       "[{\" \"=null~\"\"},s\"\\u0085 \\u2028# \"]\u{1e}null~\"\"")
+END Cases9;
+
+PROCEDURE Cases10(Case, Merge: Check);
+BEGIN
+  Case("---\nx-:\t'  \n \t\n \n  \\' # c c\n\n",
+       "{x-=s\"\\u000a\\u000a\\\\\"}");
+  Case("---\u{d}\n---x  #\u{d}\n",
+       "s---x");
+  Case("--- # c\u{d}-  ! &a \"1\\u263A\"\u{d}",
+       "[s\"1\u{263a}\"]");
+  Case("#k   # #\n-  #\n    \n",
+       "[null~\"\"]");
+  Case("1e3 :\n",
+       "{1e3=null~\"\"}");
+  Case("\t0x1F # c\n",
+       "31~0x1F");
+  Case(">-  #\u{2028}\n\n  \n\n---\t#c: d\n",
+       "s\"\"\u{1e}null~\"\"");
+  Case("-\t#c: d\n  \"k0\":  x[1]\n\n- \t-.inf 0x1F\n",
+       "[{k0=s\"x[1]\"},s\"-.inf 0x1F\"]");
+  Case("a:b\u{d}\n",
+       "s\"a:b\"");
+  Case("a,b # c\u{d}\n...\t#c: d",
+       "s\"a,b\"");
+  Case("---\u{d}\n- -\t#c: d\u{d}\n      a:\u{d}\n         a!\u{d}\n      &b e:  # c\u{d}\n \u{d}\n          g: ' # x  '\u{d}\n          ?  |+\u{d}\n            \tmore\u{d}\n             more\u{d}\n- |\u{d}\n#\u{d}\n-\u{d}\n   \t12:30\u{d}\n\t\u{d}\n",
+       "[[{a=s\"a!\",e={g=s\" # x  \",\"\\u0009more\\u000a more\\u000a\"=null~\"\"}}],s\"\",s\"12:30\"]");
+  Case("b:\n \t--\n \nit's key true:",
+       "{b=s--,\"it's key true\"=null~\"\"}");
+  Case("\"k0\":\t>\t#c: d\n\n   more\n?  >+1\n\n:\t#c: d\n 0o17 12:30 # c\n",
+       "{k0=s\"\\u000amore\\u000a\",\"\\u000a\"=s\"0o17 12:30\"}");
+  Case("c .nan 1_000\u{d}",
+       "s\"c .nan 1_000\"");
+  Case("h: \ttrue\u{d}\"k1\":\t\"\t\u{d} \"\u{d}c : '\\n \u{d}  # x''\t\u{d}\u{d} '\u{d}",
+       "{h=true~true,k1=s\" \",c=s\"\\\\n # x'\\u000a\"}");
+  Case("   # c: - \n|\t#c: d\n  '\n",
+       "s\"'\\u000a\"");
+  Case("- \n- \u{e9} a\n",
+       "[null~\"\",s\"\u{e9} a\"]");
+  Case("0x1F\n",
+       "31~0x1F");
+  Case("b:\t>\t#c: d\n",
+       "{b=s\"\"}");
+  Case("  -  0x1F 0xffffffffffffffffff key # c\n",
+       "[s\"0x1F 0xffffffffffffffffff key\"]");
+  Case("\u{feff}null q\"q :x\t#c: d\u{d}\n",
+       "s\"null q\\\"q :x\"");
+  Case("---\n-\t#c: d\n ! # c\n",
+       "[s\"\"]");
+  Case("%YAML 1.1  #\n---\n- \"\\f#\\\t\\\n   ]\"\t#c: d\n",
+       "[s\"\\u000c#\\u0009]\"]");
+  Case("- ''\u{d}",
+       "[s\"\"]");
+  Case("g: \t\"\"\nc:\t>+\n    \ne :\n: # c\n- &x-1 \t#c: d\n \n    - c:  \"\n        \"\n",
+       "{g=s\"\",c=s\"\\u000a\",e=null~\"\",\"\"=[[{c=s\" \"}]]}");
+  Case("\u{1f41f}\t#d\n",
+       "s\"\u{1f41f}\"");
+  Case("|+  #\n - x\n\n \n \n",
+       "s\"- x\\u000a\\u000a\\u000a\\u000a\"");
+  Case("    \u{d}- [] # c\u{d}...\t#c: d\u{d}",
+       "[[]]");
+  Case("--- >+  #\u{d}    a b\u{d} \u{d}    \tmore\u{d}",
+       "s\"a b\\u000a\\u000a\\u0009more\\u000a\"");
+  Case("-  #\n...\t#c: d\n",
+       "[null~\"\"]");
+  Case("it's\n---\t#c: d\n&a {}  #\n---\n|+\n '\n",
+       "s\"it's\"\u{1e}{}\u{1e}s\"'\\u000a\"");
+  Case("\u{feff}0xffffffffffffffffff 1e3\t#c: d\n... # c\n",
+       "s\"0xffffffffffffffffff 1e3\"");
+  Case("--- # c\ne: &\u{e9} [\n   =:  ]\n2026-12-26 ?x 99999999999999999999: # c\nd: |1  #\n \tmore\nb: \tx[1]\n",
+       "{e=[{\"=\"=null~\"\"}],\"2026-12-26 ?x 99999999999999999999\"=null~\"\",d=s\"\\u0009more\\u000a\",b=s\"x[1]\"}");
+  Case("a: [  !<tag:yaml.org,2002:str> &x-1 -.inf , .5, {  }\u{d} ]  #\u{d}d:   #\u{d}-\ta#b\u{d} \u{d}",
+       "{a=[s\"-.inf\",f3fe0000000000000~\".5\",{}],d=[s\"a#b\"]}");
+  Case("\t--- 0o17 <<\u{d}",
+       "s\"--- 0o17 <<\"");
+  Case("\u{feff}\n  f: true -5  #\n\n",
+       "{f=s\"true -5\"}");
+  Case("%TAG ! tag:yaml.org,2002:\u{d}\n---\t#c: d\u{d}\non  #\u{d}\n",
+       "son");
+  Case(" \u{d}\n",
+       "");
+  Case("- \t0o17",
+       "[15~0o17]");
+  Case("-  \"k0\":\n\n\n",
+       "[{k0=null~\"\"}]");
+  Case("g: ---O  #\n",
+       "{g=s---O}");
+  Case("- !<tag:yaml.org,2002:str> &x-1 d:  # c\n      g: !!str it's\n    \n  ?\n  : \t&a: -x x-",
+       "[{d={g=s\"it's\"},\"\"=s\"-x x-\"}]");
+  Case("|4-  #\n\n",
+       "s\"\"");
+  Case("\u{feff}b :\n\n",
+       "{b=null~\"\"}");
+  Case("h: &x-1 ''\n# c\n",
+       "{h=s\"\"}");
+  Case("- |+\t#c: d\n  a  {a b\n  \tmore\n",
+       "[s\"a  {a b\\u000a\\u0009more\\u000a\"]");
+  Case("- # c\n    c :  {? ...x: {\"=\"} \n\n      }\n    &b :\t>- # c\n      # no\n    \n\n    b: \n    g :\n     yes .nan \u{e9}\n# c\n-  #\n   ''\n-  a,b null key\t#c: d\n \n",
+       "[{c={\"...x\"={\"=\"=null~\"\"}},\"\"=s\"# no\",b=null~\"\",g=s\"yes .nan \u{e9}\"},s\"\",s\"a,b null key\"]");
+  Case("---  #\na:\t#c d\n   \"\n \"\n\"k11\": \t| # c\n  \n    \n\nb :  | # c\n\n \u{e9} \n",
+       "{a=s\" \",k11=s\"\",b=s\"\\u000a\u{e9} \\u000a\"}");
+  Case("\u{feff}- |\u{d} a: b\u{d} \tmore\u{d}",
+       "[s\"a: b\\u000a\\u0009more\\u000a\"]");
+  Case("\u{feff}a,b\n",
+       "s\"a,b\"")
+END Cases10;
+
+PROCEDURE Cases11(Case, Merge: Check);
+BEGIN
+  Case("|-  #\n    ",
+       "s\"\"");
+  Case("%FOO bar baz\u{d}---\u{d}b : \u{d}- \u{d}g: >  #\u{d}\u{d} \tmore\u{d} a b\u{d}h : \u{d}",
+       "{b=[null~\"\"],g=s\"\\u000a\\u0009more\\u000aa b\\u000a\",h=null~\"\"}");
+  Case("%TAG ! tag:yaml.org,2002: # c\u{d}\n--- # c\u{d}\n- null\u{d}\n",
+       "[null~null]");
+  Case("---\t#c: d\u{d}\n'\u{d}\n  \u{d}\n  \u{d}\n  \"\"' # c\u{d}\n",
+       "s\"\\u000a\\u000a\\\"\\\"\"");
+  Case("\"k0\" :  >-\u{d}\n  ?# no\u{d}\n",
+       "{k0=s\"?# no\"}");
+  Case("-\t-x <<  #\n#\n-\t>+\t#c: d\n    a b\n\n    \n\n\n    \tmore\n",
+       "[s\"-x <<\",s\"a b\\u000a\\u000a\\u000a\\u000a\\u000a\\u0009more\\u000a\"]");
+  Case("0o8# c\n",
+       "s\"0o8# c\"");
+  Case("---\n\"1\":   #\n- \t&c '\n\n ' # c\n",
+       "{1=[s\"\\u000a\"]}");
+  Case("\u{feff}---\n  h:\tFalse <<\n",
+       "{h=s\"False <<\"}");
+  Case("# c\n- it's a:b a#b\t\n\t\n -.inf 012 ",
+       "[s\"it's a:b a#b\\u000a-.inf 012\"]")
+END Cases11;
+
+PROCEDURE Cases12(Case, Merge: Check);
+BEGIN
+  Merge("m0: &l0 {e: 1}\nm1: &z\n  d: 2\n  e: 3\n  <<:\n    - h: 4\n      <<: *l0\n    - e: 5\nc1: *z\n",
+        "{m0={e=1~1},m1={d=2~2,e=3~3,h=4~4},c1={d=2~2,e=3~3,h=4~4}}");
+  Merge("m0: &z {b: {c: 1, ? << : {? << : {<<: {}, h: 5}, h: 4}, a: 2, h: 3}, <<: [], e: 6, h: {c: 7}}\nm1: &x\n  <<: []\n  g:\n    b: 8\n  b: 9\n  d: 10\nm2: &z\n  <<: [*x]\n  h: 11\nm3: &z {h: 12, << : [*x, *x]}\nm4: &y {<<: {c: {}}}\nc4: *y\nm5: &x5\n  h: 13\n  d: 14\n  <<: *y\n  b: 15\n",
+        "{m0={b={c=1~1,a=2~2,h=3~3},e=6~6,h={c=7~7}},m1={g={b=8~8},b=9~9,d=10~10},m2={h=11~11,g={b=8~8},b=9~9,d=10~10},m3={h=12~12,g={b=8~8},b=9~9,d=10~10},m4={c={}},c4={c={}},m5={h=13~13,d=14~14,b=15~15,c={}}}");
+  Merge("m0: &l0 [{b: 1}, {}]\nm1: &x1\n  << :\n    g: 2\n    << :\n      a: 3\nc1: *x1\nm2: &x {c: 4, e: 5, h: {}}\nc2: *x\n",
+        "{m0=[{b=1~1},{}],m1={g=2~2,a=3~3},c1={g=2~2,a=3~3},m2={c=4~4,e=5~5,h={}},c2={c=4~4,e=5~5,h={}}}");
+  Merge("m0: &x0 {e: 1, <<: [], f: 2, h: 3}\nc0: *x0\nm1: &y {<<: [], f: {? << : [*x0, *x0, *x0], d: {c: 4}}}\nm2: &l2 []\n",
+        "{m0={e=1~1,f=2~2,h=3~3},c0={e=1~1,f=2~2,h=3~3},m1={f={d={c=4~4},e=1~1,f=2~2,h=3~3}},m2=[]}");
+  Merge("m0: &y {e: 1}\nm1: &x1 {}\nm2: &x {<<: {}, e: {c: 2}, d: 3}\n",
+        "{m0={e=1~1},m1={},m2={e={c=2~2},d=3~3}}");
+  Merge("m0: &x\n  << :\n    a: {}\n  d: 1\nm1: &x\n  d: 2\nc1: *x\nm2: &l2 [{e: {<<: {f: 3}}}, *x, *x]\nm3: &x3 {g: 4, h: 5, e: 6, <<: {? << : *x, b: {f: 7, d: 8, a: 9}}}\nm4: &x\n  a:\n    <<: *x3\n    e:\n      g: 10\n      e: 11\n",
+        "{m0={d=1~1,a={}},m1={d=2~2},c1={d=2~2},m2=[{e={f=3~3}},{d=2~2},{d=2~2}],m3={g=4~4,h=5~5,e=6~6,b={f=7~7,d=8~8,a=9~9},d=2~2},m4={a={e={g=10~10,e=11~11},g=4~4,h=5~5,b={f=7~7,d=8~8,a=9~9},d=2~2}}}");
+  Merge("m0: &l0 []\nm1: &z\n  e:\n    f: 1\n    << : {<<: *l0, f: 2}\n  <<:\n    << : []\n  h: 3\nm2: &x2\n  a: 4\nm3: &y\n  <<: *z\n  b: 5\nm4: &z\n  a:\n    e: 6\n    a: 7\n  d: 8\n  <<:\n    - *y\nm5: &x5\n  <<:\n    - *x2\n    - *x2\n    - *x2\n",
+        "{m0=[],m1={e={f=1~1},h=3~3},m2={a=4~4},m3={b=5~5,e={f=1~1},h=3~3},m4={a={e=6~6,a=7~7},d=8~8,b=5~5,e={f=1~1},h=3~3},m5={a=4~4}}");
+  Merge("m0: &x {e: 1, b: 2, a: 3, ? << : {d: 4, f: {b: 5}, b: {g: 6, <<: {e: 7, a: 8, g: 9}}}}\nm1: &x\n  << : []\nc1: *x\n",
+        "{m0={e=1~1,b=2~2,a=3~3,d=4~4,f={b=5~5}},m1={},c1={}}");
+  Merge("m0: &y {<< : [{<<: {b: 2, ? << : {c: 3, d: 4, a: 5}}, a: 1}, {? << : [{c: 7}, {<<: {<<: {d: 10, f: 11}, c: 8, b: 9}}], a: 6}]}\nm1: &y\n  h: 12\n  f:\n    e: 13\n    b: 14\n  e: 15\nm2: &x2\n  e: 16\n  << : *y\n  c:\n    f:\n      h: 17\n      a: 18\n",
+        "{m0={a=1~1,b=2~2,c=3~3,d=4~4,f=11~11},m1={h=12~12,f={e=13~13,b=14~14},e=15~15},m2={e=16~16,c={f={h=17~17,a=18~18}},h=12~12,f={e=13~13,b=14~14}}}");
+  Merge("m0: &x {c: 1, ? << : {}, h: 2, a: 3}\nm1: &x1\n  <<:\n    - *x\n    - *x\nm2: &z\n  h: 4\n",
+        "{m0={c=1~1,h=2~2,a=3~3},m1={c=1~1,h=2~2,a=3~3},m2={h=4~4}}");
+  Merge("m0: &l0 {<< : [{h: 1}, {a: 2, f: 3, b: 4}]}\nm1: &z {e: 5, <<: [{<<: {a: 9}, d: {a: 7, f: 8}}, {<< : [{? << : {f: 12}, d: 11}, {h: 13, e: 14, c: 15}], f: 10}, {f: 16, <<: {e: 17}}], d: 6}\nc1: *z\nm3: &y\n  b:\n    g: 18\n  ? <<\n  : *z\nc3: *y\n",
+        "{m0={h=1~1,a=2~2,f=3~3,b=4~4},m1={e=5~5,d=6~6,a=9~9,f=10~10,h=13~13,c=15~15},c1={e=5~5,d=6~6,a=9~9,f=10~10,h=13~13,c=15~15},m3={b={g=18~18},e=5~5,d=6~6,a=9~9,f=10~10,h=13~13,c=15~15},c3={b={g=18~18},e=5~5,d=6~6,a=9~9,f=10~10,h=13~13,c=15~15}}");
+  Merge("m0: &x\n  << :\n    c: {b: 2, g: 3}\n    << :\n      b: 5\n      << : {}\n      c: 6\n    e: 4\n  g: 1\nm1: &x {}\nm2: &z\n  f: 7\n  c: 8\n  e:\n    << : *x\nm3: &z\n  <<: *x\nc3: *z\n",
+        "{m0={g=1~1,c={b=2~2,g=3~3},e=4~4,b=5~5},m1={},m2={f=7~7,c=8~8,e={}},m3={},c3={}}");
+  Merge("m0: &x\n  <<: {}\n  h: 1\n  a: 2\n  c: 3\nm1: &x {}\nc1: *x\nm2: &x2\n  <<:\n    - *x\n    - *x\n    - *x\n  b: 4\n  h: {g: 5, b: {}, f: {c: 6, e: 7}}\n  c: 8\nc2: *x2\nm3: &l3 [*x2, *x]\nm4: &x\n  e: 9\n  b: 10\n  a: 11\n  <<:\n    <<:\n      d: 14\n      c: 15\n    f: 12\n    a: 13\n",
+        "{m0={h=1~1,a=2~2,c=3~3},m1={},c1={},m2={b=4~4,h={g=5~5,b={},f={c=6~6,e=7~7}},c=8~8},c2={b=4~4,h={g=5~5,b={},f={c=6~6,e=7~7}},c=8~8},m3=[{b=4~4,h={g=5~5,b={},f={c=6~6,e=7~7}},c=8~8},{}],m4={e=9~9,b=10~10,a=11~11,f=12~12,d=14~14,c=15~15}}");
+  Merge("m0: &l0 [{h: 1, b: 2}]\nm1: &x1\n  e: 3\n  f: 4\n  b:\n    e: 5\n    <<: *l0\nm2: &x\n  h: 6\n  d: 7\n  << : *x1\nc2: *x\nm4: &l4 {? << : [], b: {}}\nm5: &x5\n  d: 8\n  h: 9\n  e: {c: {f: 10}}\n  <<: {e: {d: 11, g: 12, <<: *x1}}\nc5: *x5\n",
+        "{m0=[{h=1~1,b=2~2}],m1={e=3~3,f=4~4,b={e=5~5,h=1~1,b=2~2}},m2={h=6~6,d=7~7,e=3~3,f=4~4,b={e=5~5,h=1~1,b=2~2}},c2={h=6~6,d=7~7,e=3~3,f=4~4,b={e=5~5,h=1~1,b=2~2}},m4={b={}},m5={d=8~8,h=9~9,e={c={f=10~10}}},c5={d=8~8,h=9~9,e={c={f=10~10}}}}");
+  Merge("m0: &l0 {<< : {g: 1, <<: {f: 3}, c: 2}}\nm1: &l1 {? << : [{}]}\nm2: &y {d: 4, e: {h: 5, ? << : [{d: 6}, {f: 7}]}, h: 8, <<: {h: 9}}\n",
+        "{m0={g=1~1,c=2~2,f=3~3},m1={},m2={d=4~4,e={h=5~5,d=6~6,f=7~7},h=8~8}}");
+  Merge("m0: &x\n  g: 1\nm1: &x {? << : [{<< : {? << : {<<: [{<<: [{h: 3, g: 4, d: 5}, {b: 6, ? << : {a: 7, h: 8, c: 9}}, {e: 10}]}, {a: 11, f: 12, e: 13}, {<<: {g: 17, <<: {h: 18, e: 19}}, h: 14, a: 15, d: 16}]}, a: 2}}, {a: 20, d: 21}, {}]}\n",
+        "{m0={g=1~1},m1={a=2~2,h=3~3,g=4~4,d=5~5,b=6~6,c=9~9,e=10~10,f=12~12}}");
+  Merge("m0: &x\n  e: 1\n  <<: {c: 2, h: 3, ? << : {h: 4}}\nm1: &y\n  f: 5\n  <<: *x\nc1: *y\n",
+        "{m0={e=1~1,c=2~2,h=3~3},m1={f=5~5,e=1~1,c=2~2,h=3~3},c1={f=5~5,e=1~1,c=2~2,h=3~3}}");
+  Merge("m0: &z\n  f:\n    << : {}\n    e: 1\n    b: 2\nm1: &x {? << : [{f: {<< : [*z, *z], f: 3}, <<: [*z, {b: 5, g: 6}], g: 4}, *z]}\nm2: &l2 {c: 7, <<: {f: 8, a: 9, ? << : *x, g: 10}}\nm3: &z\n  c: 11\n  <<: *x\nm4: &x {<< : *z}\n",
+        "{m0={f={e=1~1,b=2~2}},m1={f={f=3~3},g=4~4,b=5~5},m2={c=7~7,f=8~8,a=9~9,g=10~10,b=5~5},m3={c=11~11,f={f=3~3},g=4~4,b=5~5},m4={c=11~11,f={f=3~3},g=4~4,b=5~5}}");
+  Merge("m0: &x {f: 1, <<: {a: {f: 4, d: 5}}, e: 2, d: 3}\nm1: &x1\n  << :\n    - *x\n    - *x\n  d: 6\nm2: &z {b: 7}\n",
+        "{m0={f=1~1,e=2~2,d=3~3,a={f=4~4,d=5~5}},m1={d=6~6,f=1~1,e=2~2,a={f=4~4,d=5~5}},m2={b=7~7}}");
+  Merge("m0: &y\n  f: {}\n  d: 1\nm1: &x {f: 2, <<: *y}\nc1: *x\nm2: &y\n  <<: {h: 4, a: 5, d: {h: 6}}\n  e: 3\nm3: &x\n  h: 7\n  << :\n    - <<: *y\n  e: 8\n  c: 9\nc3: *x\n",
+        "{m0={f={},d=1~1},m1={f=2~2,d=1~1},c1={f=2~2,d=1~1},m2={e=3~3,h=4~4,a=5~5,d={h=6~6}},m3={h=7~7,e=8~8,c=9~9,a=5~5,d={h=6~6}},c3={h=7~7,e=8~8,c=9~9,a=5~5,d={h=6~6}}}");
+  Merge("m0: &y\n  c: 1\n  ? <<\n  : [{<<: {<<: [{}, {g: 3}]}, d: {e: 2}}]\nm1: &y {c: 4, g: {b: {? << : {? << : {h: 10, c: 11, d: 12, <<: []}, d: 8, a: 9}, e: 5, a: 6, g: 7}, c: 13, a: 14}, <<: [], h: 15}\nm2: &l2 [*y, {f: 16}, *y]\nm3: &z {d: 17, a: 18, g: 19}\nc3: *z\n",
+        "{m0={c=1~1,d={e=2~2},g=3~3},m1={c=4~4,g={b={e=5~5,a=6~6,g=7~7,d=8~8,h=10~10,c=11~11},c=13~13,a=14~14},h=15~15},m2=[{c=4~4,g={b={e=5~5,a=6~6,g=7~7,d=8~8,h=10~10,c=11~11},c=13~13,a=14~14},h=15~15},{f=16~16},{c=4~4,g={b={e=5~5,a=6~6,g=7~7,d=8~8,h=10~10,c=11~11},c=13~13,a=14~14},h=15~15}],m3={d=17~17,a=18~18,g=19~19},c3={d=17~17,a=18~18,g=19~19}}");
+  Merge("m0: &x\n  ? <<\n  :\n    - {}\n    - {}\n  f: 1\n  e: 2\nm1: &x1\n  <<:\n    - *x\n    - h: 9\n  c: {<<: *x, g: 3, b: 4, e: {e: 5, h: 6, <<: *x}}\n  h: 7\n  g: 8\nc1: *x1\n",
+        "{m0={f=1~1,e=2~2},m1={c={g=3~3,b=4~4,e={e=5~5,h=6~6,f=1~1},f=1~1},h=7~7,g=8~8,f=1~1,e=2~2},c1={c={g=3~3,b=4~4,e={e=5~5,h=6~6,f=1~1},f=1~1},h=7~7,g=8~8,f=1~1,e=2~2}}");
+  Merge("m0: &x0 {b: 1, << : [{e: 2, d: 3}, {c: 4}]}\nm1: &x\n  e: 5\n  ? <<\n  : []\nc1: *x\nm2: &z\n  h: 6\nm3: &x {<< : [*x0, *z]}\n",
+        "{m0={b=1~1,e=2~2,d=3~3,c=4~4},m1={e=5~5},c1={e=5~5},m2={h=6~6},m3={b=1~1,e=2~2,d=3~3,c=4~4,h=6~6}}");
+  Merge("m0: &z\n  h: {}\n  g:\n    g: 1\n    <<: {f: 3, a: 4}\n    b: 2\nm1: &x\n  a: 5\n  e: 6\n  b: 7\nm2: &x\n  d: 8\n  << :\n    f: 11\n  b: 9\n  g: 10\nc2: *x\nm3: &y\n  ? <<\n  :\n    b: 13\n    ? <<\n    : *x\n  c: 12\nm4: &z {a: 14, e: 15, ? << : *y, d: {g: 16, <<: [*x, *x], d: 17, e: 18}}\nm5: &y\n  b: 19\n  f: 20\nc5: *y\n",
+        "{m0={h={},g={g=1~1,b=2~2,f=3~3,a=4~4}},m1={a=5~5,e=6~6,b=7~7},m2={d=8~8,b=9~9,g=10~10,f=11~11},c2={d=8~8,b=9~9,g=10~10,f=11~11},m3={c=12~12,b=13~13,d=8~8,g=10~10,f=11~11},m4={a=14~14,e=15~15,d={g=16~16,d=17~17,e=18~18,b=9~9,f=11~11},c=12~12,b=13~13,g=10~10,f=11~11},m5={b=19~19,f=20~20},c5={b=19~19,f=20~20}}");
+  Merge("m0: &x\n  f: 1\n  c: 2\n  b: 3\nm1: &x1\n  ? <<\n  :\n    - *x\nc1: *x1\n",
+        "{m0={f=1~1,c=2~2,b=3~3},m1={f=1~1,c=2~2,b=3~3},c1={f=1~1,c=2~2,b=3~3}}");
+  Merge("m0: &x0 {h: 1, d: 2, <<: {}}\nm1: &x1 {h: {<<: *x0}, e: 3, << : [{g: {h: 4}, << : [{a: 8}, {? << : [*x0, {d: 9}]}], a: {g: 5, c: 6, d: 7}}, *x0]}\nm2: &x2 {<<: *x0, a: 10}\nm3: &x3 {<<: *x2, c: 11}\nc3: *x3\n",
+        "{m0={h=1~1,d=2~2},m1={h={h=1~1,d=2~2},e=3~3,g={h=4~4},a={g=5~5,c=6~6,d=7~7},d=2~2},m2={a=10~10,h=1~1,d=2~2},m3={c=11~11,a=10~10,h=1~1,d=2~2},c3={c=11~11,a=10~10,h=1~1,d=2~2}}");
+  Merge("m0: &l0 {d: {d: 1, <<: {a: 2, <<: {e: 3, b: 4, f: 5}}}, a: 6, f: 7}\nm1: &x {c: 8, d: 9, <<: []}\nm2: &l2 {}\n",
+        "{m0={d={d=1~1,a=2~2,e=3~3,b=4~4,f=5~5},a=6~6,f=7~7},m1={c=8~8,d=9~9},m2={}}");
+  Merge("m0: &l0 [{e: 1}, {g: 2, e: 3}]\nm1: &x1\n  << :\n    << :\n      c: 14\n    f: 11\n    h: 12\n    c: 13\n  b: {f: {<<: {f: 4, d: 5, <<: [{<<: [], f: 6, e: 7}, {}, {a: 8, <<: {g: 9}}]}}, c: 10}\nm2: &x {? << : *x1, h: 15}\n",
+        "{m0=[{e=1~1},{g=2~2,e=3~3}],m1={b={f={f=4~4,d=5~5,e=7~7,a=8~8,g=9~9},c=10~10},f=11~11,h=12~12,c=13~13},m2={h=15~15,b={f={f=4~4,d=5~5,e=7~7,a=8~8,g=9~9},c=10~10},f=11~11,c=13~13}}");
+  Merge("m0: &x\n  << : {}\n  e: 1\nc0: *x\nm1: &z {<<: *x}\nm2: &x2\n  f: 2\n  b: 3\n  h: 4\n  <<: *x\n",
+        "{m0={e=1~1},c0={e=1~1},m1={e=1~1},m2={f=2~2,b=3~3,h=4~4,e=1~1}}");
+  Merge("m0: &x {h: 1, b: {}}\nm1: &x1\n  ? <<\n  : [*x, {? << : [], h: 3}, *x]\n  b: 2\nm2: &x {<< : {e: {? << : [*x1, *x1, *x1], d: 4}, <<: *x1}}\nc2: *x\nm3: &x {e: 5, a: {g: 6, << : {a: 7, d: 8, g: 9}}}\n",
+        "{m0={h=1~1,b={}},m1={b=2~2,h=1~1},m2={e={d=4~4,b=2~2,h=1~1},b=2~2,h=1~1},c2={e={d=4~4,b=2~2,h=1~1},b=2~2,h=1~1},m3={e=5~5,a={g=6~6,a=7~7,d=8~8}}}");
+  Merge("m0: &z {g: {c: 1, e: 2, f: 3}, d: 4, a: 5, <<: {f: 6, h: 7}}\nm1: &y {}\nm4: &x4\n  << :\n    a: 9\n  a: 8\n",
+        "{m0={g={c=1~1,e=2~2,f=3~3},d=4~4,a=5~5,f=6~6,h=7~7},m1={},m4={a=8~8}}");
+  Merge("m0: &l0 {<< : {h: 2, <<: [{h: 3, e: 4, b: 5}]}, c: 1}\nm1: &x {}\nm2: &x\n  a:\n    d: 6\n    <<:\n      d: 7\n      e: 8\n    e: {}\nm4: &x {<<: {b: {g: 9, <<: [{c: 10}]}, g: 11, e: {a: 12, g: 13, h: 14}}}\n",
+        "{m0={c=1~1,h=2~2,e=4~4,b=5~5},m1={},m2={a={d=6~6,e={}}},m4={b={g=9~9,c=10~10},g=11~11,e={a=12~12,g=13~13,h=14~14}}}");
+  Merge("m0: &l0 {<< : [{<<: {<< : {<< : {<<: [{d: 4, b: 5, f: 6}]}, c: 2, a: 3}, a: 1}}]}\nm1: &y\n  g: {e: 7, ? << : [{g: 8, ? << : []}, {<<: *l0}], a: {}}\nm2: &z {}\nm3: &x3 {}\nm4: &x4 {e: 9, a: 10, g: 11, <<: {e: 12, g: 13, c: 14}}\nm5: &x5 {<<: *x3, f: 15, e: 16}\nc5: *x5\n",
+        "{m0={a=1~1,c=2~2,d=4~4,b=5~5,f=6~6},m1={g={e=7~7,a={},g=8~8,c=2~2,d=4~4,b=5~5,f=6~6}},m2={},m3={},m4={e=9~9,a=10~10,g=11~11,c=14~14},m5={f=15~15,e=16~16},c5={f=15~15,e=16~16}}");
+  Merge("m0: &z\n  h: 1\nm1: &x1\n  f: 2\nc1: *x1\nm2: &z {}\nm3: &x3\n  c: 3\n  d:\n    e: 4\n  << : *z\nm4: &y\n  f: 5\n  <<: *x3\n  e: 6\nm5: &x\n  ? <<\n  :\n    - *y\nc5: *x\n",
+        "{m0={h=1~1},m1={f=2~2},c1={f=2~2},m2={},m3={c=3~3,d={e=4~4}},m4={f=5~5,e=6~6,c=3~3,d={e=4~4}},m5={f=5~5,e=6~6,c=3~3,d={e=4~4}},c5={f=5~5,e=6~6,c=3~3,d={e=4~4}}}");
+  Merge("m0: &z\n  e: 1\n  <<:\n    - {}\nc0: *z\nm1: &z\n  <<:\n    <<:\n      f: 3\n      a: 4\n      <<: {}\n      b: 5\n    g: 2\n",
+        "{m0={e=1~1},c0={e=1~1},m1={g=2~2,f=3~3,a=4~4,b=5~5}}");
+  Merge("m0: &x0 {? << : [{b: {}}]}\nm1: &y\n  ? <<\n  :\n    <<: []\n    f:\n      <<:\n        h: 1\n        <<:\n          - *x0\n        c: 2\n        d: 3\n    c: 4\nm2: &x2\n  f: 5\n  <<: *x0\n",
+        "{m0={b={}},m1={f={h=1~1,c=2~2,d=3~3,b={}},c=4~4},m2={f=5~5,b={}}}");
+  Merge("m0: &y {<<: [{d: 1}, {a: 2, d: 3, h: {<<: [{f: 5, a: 6, ? << : {b: 8}, h: 7}, {e: 9, <<: [{<< : [{g: 12}, {g: 13}], h: 11}], h: 10}], h: 4}}]}\nm1: &y {? << : [{a: 16}, {b: 17, e: 18}], g: {f: 14, c: 15}}\nc1: *y\n",
+        "{m0={d=1~1,a=2~2,h={h=4~4,f=5~5,a=6~6,b=8~8,e=9~9,g=12~12}},m1={g={f=14~14,c=15~15},a=16~16,b=17~17,e=18~18},c1={g={f=14~14,c=15~15},a=16~16,b=17~17,e=18~18}}");
+  Merge("m0: &y {b: {f: 1, c: 2, e: 3}, f: {<< : []}, << : [], d: {h: 4, d: 5}}\nc0: *y\nm1: &z {<<: *y, b: 6, h: 7, f: 8}\nm2: &l2 [*z, *y]\nm3: &x\n  e: 9\n  <<: *y\n  a: 10\n",
+        "{m0={b={f=1~1,c=2~2,e=3~3},f={},d={h=4~4,d=5~5}},c0={b={f=1~1,c=2~2,e=3~3},f={},d={h=4~4,d=5~5}},m1={b=6~6,h=7~7,f=8~8,d={h=4~4,d=5~5}},m2=[{b=6~6,h=7~7,f=8~8,d={h=4~4,d=5~5}},{b={f=1~1,c=2~2,e=3~3},f={},d={h=4~4,d=5~5}}],m3={e=9~9,a=10~10,b={f=1~1,c=2~2,e=3~3},f={},d={h=4~4,d=5~5}}}");
+  Merge("m0: &x0\n  g: 1\n  f: 2\n  c: 3\nm1: &z\n  e:\n    e: 4\n    <<: *x0\n    h: 5\n  d: 6\n  <<: [*x0]\nm2: &x2 {d: 7}\nm3: &x\n  g:\n    e: 8\n  <<: *z\n  b: 9\n  c:\n    g: 10\n    << :\n      - *x2\n      - *z\n      - a: 12\n        g: 13\n        e: 14\n    e: 11\nc3: *x\n",
+        "{m0={g=1~1,f=2~2,c=3~3},m1={e={e=4~4,h=5~5,g=1~1,f=2~2,c=3~3},d=6~6,g=1~1,f=2~2,c=3~3},m2={d=7~7},m3={g={e=8~8},b=9~9,c={g=10~10,e=11~11,d=7~7,f=2~2,c=3~3,a=12~12},e={e=4~4,h=5~5,g=1~1,f=2~2,c=3~3},d=6~6,f=2~2},c3={g={e=8~8},b=9~9,c={g=10~10,e=11~11,d=7~7,f=2~2,c=3~3,a=12~12},e={e=4~4,h=5~5,g=1~1,f=2~2,c=3~3},d=6~6,f=2~2}}");
+  Merge("m0: &x\n  a: 1\n  <<:\n    <<:\n      - h: 3\n        d: 4\n      - {}\n    d: 2\nm1: &z\n  g:\n    << : [*x, *x]\n  <<:\n    h: 5\n",
+        "{m0={a=1~1,d=2~2,h=3~3},m1={g={a=1~1,d=2~2,h=3~3},h=5~5}}");
+  Merge("m0: &x0\n  b: 1\n  h: 2\nm1: &y {g: 3, e: 4, c: 5}\nc1: *y\nm2: &y\n  <<: []\nc2: *y\nm3: &z {}\nm4: &y {<< : [*z, {g: 6}]}\n",
+        "{m0={b=1~1,h=2~2},m1={g=3~3,e=4~4,c=5~5},c1={g=3~3,e=4~4,c=5~5},m2={},c2={},m3={},m4={g=6~6}}");
+  Merge("m0: &x {<< : {g: {g: 1}, <<: {}}}\nm1: &y\n  ? <<\n  :\n    - *x\n    - *x\n  h:\n    e: 2\nm4: &z\n  <<: {<< : *y, f: 6}\n  h:\n    h:\n      b: 3\n      e: 4\n    <<:\n      - *x\n  g: 5\nc4: *z\n",
+        "{m0={g={g=1~1}},m1={h={e=2~2},g={g=1~1}},m4={h={h={b=3~3,e=4~4},g={g=1~1}},g=5~5,f=6~6},c4={h={h={b=3~3,e=4~4},g={g=1~1}},g=5~5,f=6~6}}");
+  Merge("m0: &x\n  << :\n    - h: 1\n      << : {}\n    - c:\n        d: 2\n      b: 3\n      << :\n        d: 6\n      d:\n        h: 4\n        e: 5\n  f: {f: {<<: []}}\n  d: {}\nc0: *x\nm1: &x1\n  a: 7\n",
+        "{m0={f={f={}},d={},h=1~1,c={d=2~2},b=3~3},c0={f={f={}},d={},h=1~1,c={d=2~2},b=3~3},m1={a=7~7}}");
+  Merge("m0: &y\n  << :\n    - b:\n        d: 2\n      ? <<\n      : [{}]\n      g: 3\n      h:\n        <<:\n          a: 5\n          << : {<<: {b: 8}, e: 6, b: 7}\n        a: 4\n  d: 1\nm1: &x1\n  <<: *y\n  h: 9\n",
+        "{m0={d=1~1,b={d=2~2},g=3~3,h={a=4~4,e=6~6,b=7~7}},m1={h=9~9,d=1~1,b={d=2~2},g=3~3}}");
+  Merge("m0: &y\n  ? <<\n  : []\nm1: &x1\n  c: {e: 1, f: 2, c: 3}\n  <<:\n    - *y\n    - *y\nm2: &y {}\nm3: &x3 {f: 4, d: 5, g: {d: {? << : *y, f: 6}, e: 7, f: {? << : [*x1], a: 8}}}\nm4: &x {}\nc4: *x\nm5: &x5\n  a: {c: 9, e: {<<: [*x], h: 10}, a: 11}\n  <<:\n    - c: 12\n      h: 13\n      b: 14\n    - *x\n",
+        "{m0={},m1={c={e=1~1,f=2~2,c=3~3}},m2={},m3={f=4~4,d=5~5,g={d={f=6~6},e=7~7,f={a=8~8,c={e=1~1,f=2~2,c=3~3}}}},m4={},c4={},m5={a={c=9~9,e={h=10~10},a=11~11},c=12~12,h=13~13,b=14~14}}");
+  Merge("m0: &x\n  e: 1\nc0: *x\nm1: &x1\n  ? <<\n  : {}\n  e: 2\n  a:\n    h: 3\n    c: 4\n    f: 5\n  b: 6\nm2: &x2\n  g: 7\n  << :\n    - *x\n    - *x\n    - *x\n  e: 8\n  b: 9\nc2: *x2\nm3: &x3 {<< : *x2}\nm5: &x5\n  b: 10\n  c: 11\n  <<: *x\n  f: 12\n",
+        "{m0={e=1~1},c0={e=1~1},m1={e=2~2,a={h=3~3,c=4~4,f=5~5},b=6~6},m2={g=7~7,e=8~8,b=9~9},c2={g=7~7,e=8~8,b=9~9},m3={g=7~7,e=8~8,b=9~9},m5={b=10~10,c=11~11,f=12~12,e=1~1}}");
+  Merge("m0: &x0\n  << :\n    d: 1\nm1: &x1 {d: 2, h: {b: 3, <<: *x0, d: 4, e: 5}, <<: [*x0, {e: {e: 7}, a: {}}, *x0], f: 6}\nc1: *x1\nm2: &y\n  g:\n    g: 8\n    a: 9\n    <<: *x1\nm3: &y\n  b: {? << : *x0, f: 10}\nm4: &x\n  b: 11\nm5: &z\n  a: 12\n  << :\n    c: 15\n    a: 16\n  c: 13\n  f:\n    a: 14\nc5: *z\n",
+        "{m0={d=1~1},m1={d=2~2,h={b=3~3,d=4~4,e=5~5},f=6~6,e={e=7~7},a={}},c1={d=2~2,h={b=3~3,d=4~4,e=5~5},f=6~6,e={e=7~7},a={}},m2={g={g=8~8,a=9~9,d=2~2,h={b=3~3,d=4~4,e=5~5},f=6~6,e={e=7~7}}},m3={b={f=10~10,d=1~1}},m4={b=11~11},m5={a=12~12,c=13~13,f={a=14~14}},c5={a=12~12,c=13~13,f={a=14~14}}}");
+  Merge("m0: &y {<<: {<< : {g: 8, e: 9, h: 10}, d: {h: 5, f: 6, ? << : {a: 7}}}, e: {<<: [{a: 1, b: 2, << : {c: 3}}]}, f: 4}\nm1: &x {d: 11, ? << : {<<: [*y, *y, *y], b: 12, g: 13, e: {}}}\n",
+        "{m0={e={a=1~1,b=2~2,c=3~3},f=4~4,d={h=5~5,f=6~6,a=7~7},g=8~8,h=10~10},m1={d=11~11,b=12~12,g=13~13,e={},f=4~4,h=10~10}}");
+  Merge("m0: &l0 [{f: 1}, {g: 2}]\nm1: &y\n  <<:\n    f: 3\n    b: 4\nc1: *y\n",
+        "{m0=[{f=1~1},{g=2~2}],m1={f=3~3,b=4~4},c1={f=3~3,b=4~4}}");
+  Merge("m0: &x\n  f: 1\n  <<: {}\n  b: 2\n  d: 3\nm1: &x1 {g: 4, <<: *x}\nc1: *x1\nm2: &x\n  h: 5\nm4: &z\n  h: 6\n  <<:\n    - *x\n  g: 7\n  c: 8\n",
+        "{m0={f=1~1,b=2~2,d=3~3},m1={g=4~4,f=1~1,b=2~2,d=3~3},c1={g=4~4,f=1~1,b=2~2,d=3~3},m2={h=5~5},m4={h=6~6,g=7~7,c=8~8}}");
+  Merge("m0: &x\n  g: 1\n  b: 2\n  << :\n    - {}\n  e: 3\nc0: *x\nm1: &x1\n  <<:\n    - *x\n  e: 4\nc1: *x1\nm2: &x\n  ? <<\n  : *x1\n  a: 5\nm3: &z\n  d: 6\n  b: 7\n  h: 8\nm4: &y\n  e: 9\n  ? <<\n  : {<< : *x1, c: 10}\n",
+        "{m0={g=1~1,b=2~2,e=3~3},c0={g=1~1,b=2~2,e=3~3},m1={e=4~4,g=1~1,b=2~2},c1={e=4~4,g=1~1,b=2~2},m2={a=5~5,e=4~4,g=1~1,b=2~2},m3={d=6~6,b=7~7,h=8~8},m4={e=9~9,c=10~10,g=1~1,b=2~2}}");
+  Merge("m0: &x\n  f:\n    h: 1\n  g: 2\n  e: {a: 3, e: {f: 4, <<: [{}]}, g: {d: 5, f: 6}}\nm1: &x1\n  a: 7\n  <<:\n    - *x\n    - *x\nm2: &y\n  f:\n    b: 8\n    d: 9\n    << : *x\n    h: 10\n  <<:\n    - *x\n    - *x\nc2: *y\nm3: &y\n  <<: *x1\nc3: *y\nm4: &z\n  e:\n    ? <<\n    : *y\n    c: 11\n  << : *x1\n  d: 12\n  f: 13\n",
+        "{m0={f={h=1~1},g=2~2,e={a=3~3,e={f=4~4},g={d=5~5,f=6~6}}},m1={a=7~7,f={h=1~1},g=2~2,e={a=3~3,e={f=4~4},g={d=5~5,f=6~6}}},m2={f={b=8~8,d=9~9,h=10~10,f={h=1~1},g=2~2,e={a=3~3,e={f=4~4},g={d=5~5,f=6~6}}},g=2~2,e={a=3~3,e={f=4~4},g={d=5~5,f=6~6}}},c2={f={b=8~8,d=9~9,h=10~10,f={h=1~1},g=2~2,e={a=3~3,e={f=4~4},g={d=5~5,f=6~6}}},g=2~2,e={a=3~3,e={f=4~4},g={d=5~5,f=6~6}}},m3={a=7~7,f={h=1~1},g=2~2,e={a=3~3,e={f=4~4},g={d=5~5,f=6~6}}},c3={a=7~7,f={h=1~1},g=2~2,e={a=3~3,e={f=4~4},g={d=5~5,f=6~6}}},m4={e={c=11~11,a=7~7,f={h=1~1},g=2~2,e={a=3~3,e={f=4~4},g={d=5~5,f=6~6}}},d=12~12,f=13~13,a=7~7,g=2~2}}");
+  Merge("m0: &x0\n  <<: [{c: 1, << : {h: 4, b: 5}, b: {e: 2}, d: 3}, {e: 6, d: 7, g: 8}, {g: 9}]\nc0: *x0\nm1: &x {e: 10, f: 11, h: {g: 12, <<: *x0, c: 13, d: 14}}\nm2: &x {<< : [], e: 15}\nm3: &y\n  h:\n    <<: *x\n  b: {}\n  g: 16\n  << : *x0\nm4: &l4 [*y, *x, *x]\n",
+        "{m0={c=1~1,b={e=2~2},d=3~3,h=4~4,e=6~6,g=8~8},c0={c=1~1,b={e=2~2},d=3~3,h=4~4,e=6~6,g=8~8},m1={e=10~10,f=11~11,h={g=12~12,c=13~13,d=14~14,b={e=2~2},h=4~4,e=6~6}},m2={e=15~15},m3={h={e=15~15},b={},g=16~16,c=1~1,d=3~3,e=6~6},m4=[{h={e=15~15},b={},g=16~16,c=1~1,d=3~3,e=6~6},{e=15~15},{e=15~15}]}");
+  Merge("m0: &x {d: 1, g: 2, h: 3}\nm1: &x\n  <<:\n    <<:\n      - b: 6\n    c: 5\n  f: 4\n",
+        "{m0={d=1~1,g=2~2,h=3~3},m1={f=4~4,c=5~5,b=6~6}}");
+  Merge("m0: &x0\n  <<: {}\n  a: 1\nm1: &x\n  e:\n    g:\n      e: 2\n      g: 3\n    f: {g: 4, h: 5}\n  <<: *x0\nm2: &z\n  <<:\n    g: 7\n    c:\n      << : *x0\n      g: 8\n      a: 9\n      b: 10\n    e: 11\n  f: 6\nm3: &x\n  f:\n    a: 12\n  g: 13\n  b: 14\nc3: *x\n",
+        "{m0={a=1~1},m1={e={g={e=2~2,g=3~3},f={g=4~4,h=5~5}},a=1~1},m2={f=6~6,g=7~7,c={g=8~8,a=9~9,b=10~10},e=11~11},m3={f={a=12~12},g=13~13,b=14~14},c3={f={a=12~12},g=13~13,b=14~14}}");
+  Merge("m0: &y {e: {? << : {a: 1, b: 2}}}\nm1: &z\n  h: 3\n  << :\n    d:\n      g: 4\n      e: 5\n    f: {}\nc1: *z\nm2: &l2 []\n",
+        "{m0={e={a=1~1,b=2~2}},m1={h=3~3,d={g=4~4,e=5~5},f={}},c1={h=3~3,d={g=4~4,e=5~5},f={}},m2=[]}");
+  Merge("m0: &x {}\nm1: &y {<< : *x, f: 1}\nm3: &x3\n  b: 2\n  << :\n    - *y\n    - *y\n",
+        "{m0={},m1={f=1~1},m3={b=2~2,f=1~1}}");
+  Merge("m0: &y {}\nc0: *y\nm1: &l1 [*y, *y, {<<: {}}]\nm2: &x\n  <<: *y\n",
+        "{m0={},c0={},m1=[{},{},{}],m2={}}");
+  Merge("m0: &z {b: 1, a: 2, <<: {h: 3, g: 4}}\nm1: &y {<< : *z}\nm2: &y\n  ? <<\n  : *z\n  c: 5\nm3: &x3\n  ? <<\n  :\n    <<: *y\n    d: 11\n    b:\n      ? <<\n      : *z\n    e: 12\n  a:\n    b: 6\n    <<: []\n    h: 7\n    c: 8\n  f: 9\n  g: 10\nc3: *x3\nm4: &z {f: {}, b: {}}\nc4: *z\n",
+        "{m0={b=1~1,a=2~2,h=3~3,g=4~4},m1={b=1~1,a=2~2,h=3~3,g=4~4},m2={c=5~5,b=1~1,a=2~2,h=3~3,g=4~4},m3={a={b=6~6,h=7~7,c=8~8},f=9~9,g=10~10,d=11~11,b={b=1~1,a=2~2,h=3~3,g=4~4},e=12~12,c=5~5,h=3~3},c3={a={b=6~6,h=7~7,c=8~8},f=9~9,g=10~10,d=11~11,b={b=1~1,a=2~2,h=3~3,g=4~4},e=12~12,c=5~5,h=3~3},m4={f={},b={}},c4={f={},b={}}}");
+  Merge("m0: &y\n  <<: {a: 2, c: {a: 3}}\n  e: 1\nc0: *y\nm1: &x {e: 4, f: {b: {e: 5}, f: {a: 6}, e: 7}, c: 8, <<: [*y, *y, {<< : {h: 11}, f: {h: 9, c: 10}}]}\nm2: &z {b: {? << : *y}, <<: [*y]}\nm3: &x {h: {g: {<<: *y}}, f: {e: 12, d: 13}, c: 14}\n",
+        "{m0={e=1~1,a=2~2,c={a=3~3}},c0={e=1~1,a=2~2,c={a=3~3}},m1={e=4~4,f={b={e=5~5},f={a=6~6},e=7~7},c=8~8,a=2~2,h=11~11},m2={b={e=1~1,a=2~2,c={a=3~3}},e=1~1,a=2~2,c={a=3~3}},m3={h={g={e=1~1,a=2~2,c={a=3~3}}},f={e=12~12,d=13~13},c=14~14}}");
+  Merge("m0: &z\n  g: 1\n  c: 2\nm1: &y\n  a: 3\n  b: 4\n  <<: *z\nc1: *y\n",
+        "{m0={g=1~1,c=2~2},m1={a=3~3,b=4~4,g=1~1,c=2~2},c1={a=3~3,b=4~4,g=1~1,c=2~2}}");
+  Merge("m0: &x\n  <<:\n    ? <<\n    :\n      e: 2\n      << : [{d: 5, h: 6}, {b: 7, h: 8, a: 9}]\n      c: 3\n      d: 4\n  c: 1\nm1: &z\n  a: 10\nm2: &x2\n  g: 11\n  f: 12\n  <<: *z\nm3: &z\n  <<:\n    - *x2\n    - *x2\n    - *x2\nm4: &x4\n  <<: []\n  d: 13\n",
+        "{m0={c=1~1,e=2~2,d=4~4,h=6~6,b=7~7,a=9~9},m1={a=10~10},m2={g=11~11,f=12~12,a=10~10},m3={g=11~11,f=12~12,a=10~10},m4={d=13~13}}");
+  Merge("m0: &x\n  g: 1\n  d:\n    d:\n      c: 2\n      d: 3\n      << :\n        - f: 5\n      g: 4\nm1: &z\n  <<: *x\n  c:\n    ? <<\n    :\n      - *x\n",
+        "{m0={g=1~1,d={d={c=2~2,d=3~3,g=4~4,f=5~5}}},m1={c={g=1~1,d={d={c=2~2,d=3~3,g=4~4,f=5~5}}},g=1~1,d={d={c=2~2,d=3~3,g=4~4,f=5~5}}}}");
+  Merge("m0: &x\n  h:\n    h: 1\n    d: 2\n    f: 3\nm1: &y {<<: [*x, *x]}\nm2: &x2\n  e: 4\n  a: 5\nc2: *x2\nm3: &l3 [*x, *x2, *x]\nm4: &l4 [*x]\n",
+        "{m0={h={h=1~1,d=2~2,f=3~3}},m1={h={h=1~1,d=2~2,f=3~3}},m2={e=4~4,a=5~5},c2={e=4~4,a=5~5},m3=[{h={h=1~1,d=2~2,f=3~3}},{e=4~4,a=5~5},{h={h=1~1,d=2~2,f=3~3}}],m4=[{h={h=1~1,d=2~2,f=3~3}}]}");
+  Merge("m0: &y\n  h: 1\n  d: 2\nm1: &y {<< : [{g: 4, d: 5}], a: 3}\nm2: &x\n  c: 6\n  f: 7\n  <<:\n    - a: 8\n      f: 9\n    - *y\n",
+        "{m0={h=1~1,d=2~2},m1={a=3~3,g=4~4,d=5~5},m2={c=6~6,f=7~7,a=8~8,g=4~4,d=5~5}}");
+  Merge("m0: &l0 {a: 1}\nm1: &x1\n  ? <<\n  :\n    h: 2\nm2: &y\n  <<: *x1\nc2: *y\nm4: &x4\n  d:\n    h: 3\n  h: 4\n  e: 5\n  ? <<\n  : *l0\n",
+        "{m0={a=1~1},m1={h=2~2},m2={h=2~2},c2={h=2~2},m4={d={h=3~3},h=4~4,e=5~5,a=1~1}}");
+  Merge("m0: &y {? << : [], a: 1}\nm1: &z\n  ? <<\n  :\n    - *y\n  b: 2\n  f: 3\n  e:\n    b: 4\n    a: 5\n    g: 6\nm2: &y {d: {b: 7, d: {g: 8}}, h: {<<: [*z, *z], c: 9, g: 10}}\nm3: &y {<<: *z}\nm4: &x {c: 11, <<: [*z, *y, *y]}\n",
+        "{m0={a=1~1},m1={b=2~2,f=3~3,e={b=4~4,a=5~5,g=6~6},a=1~1},m2={d={b=7~7,d={g=8~8}},h={c=9~9,g=10~10,b=2~2,f=3~3,e={b=4~4,a=5~5,g=6~6},a=1~1}},m3={b=2~2,f=3~3,e={b=4~4,a=5~5,g=6~6},a=1~1},m4={c=11~11,b=2~2,f=3~3,e={b=4~4,a=5~5,g=6~6},a=1~1}}");
+  Merge("m0: &l0 {h: 1, d: 2, ? << : {<< : {g: 3, h: 4, <<: {a: 5}}}}\nm1: &x1\n  h: 6\n  <<: *l0\n  f: {}\n",
+        "{m0={h=1~1,d=2~2,g=3~3,a=5~5},m1={h=6~6,f={},d=2~2,g=3~3,a=5~5}}");
+  Merge("m0: &y {? << : [{h: {h: 3}, g: 4}, {<< : [{d: 8}], c: 5, e: 6, g: 7}], a: 1, b: 2}\nc0: *y\nm1: &z {}\nc1: *z\n",
+        "{m0={a=1~1,b=2~2,h={h=3~3},g=4~4,c=5~5,e=6~6,d=8~8},c0={a=1~1,b=2~2,h={h=3~3},g=4~4,c=5~5,e=6~6,d=8~8},m1={},c1={}}");
+  Merge("m0: &l0 {}\nm1: &x1 {h: 1, <<: [{f: {}}]}\nm2: &x2 {h: 2, << : *l0, e: 3, d: 4}\nm3: &z\n  d: 5\nc3: *z\n",
+        "{m0={},m1={h=1~1,f={}},m2={h=2~2,e=3~3,d=4~4},m3={d=5~5},c3={d=5~5}}");
+  Merge("m0: &x\n  h: 1\n  <<:\n    e: 3\n    <<: []\n    f: 4\n    c: 5\n  g: 2\nm1: &z\n  g: 6\n  << :\n    - *x\n    - *x\nm2: &x2\n  b: 7\n  a: {<<: *z}\nm3: &x\n  b: 8\n  c:\n    b: 9\n  g: 10\n  <<: [*x2, *z]\nm4: &x\n  <<: *z\nm5: &x {<< : [*x2, *z], f: {e: {}, ? << : {g: 11, f: 12, e: 13, <<: *x2}}}\n",
+        "{m0={h=1~1,g=2~2,e=3~3,f=4~4,c=5~5},m1={g=6~6,h=1~1,e=3~3,f=4~4,c=5~5},m2={b=7~7,a={g=6~6,h=1~1,e=3~3,f=4~4,c=5~5}},m3={b=8~8,c={b=9~9},g=10~10,a={g=6~6,h=1~1,e=3~3,f=4~4,c=5~5},h=1~1,e=3~3,f=4~4},m4={g=6~6,h=1~1,e=3~3,f=4~4,c=5~5},m5={f={e={},g=11~11,f=12~12,b=7~7,a={g=6~6,h=1~1,e=3~3,f=4~4,c=5~5}},b=7~7,a={g=6~6,h=1~1,e=3~3,f=4~4,c=5~5},g=6~6,h=1~1,e=3~3,c=5~5}}");
+  Merge("m0: &l0 {h: 1}\nm1: &x1\n  h: 2\n  <<:\n    - <<: *l0\n      d: 5\n      a: {a: 6}\n      b: {}\n    - <<:\n        c: 8\n      g: 7\n  b: 3\n  g: 4\n",
+        "{m0={h=1~1},m1={h=2~2,b=3~3,g=4~4,d=5~5,a={a=6~6},c=8~8}}");
+  Merge("m0: &x0\n  <<: {}\nm1: &x\n  b:\n    h: 1\nm2: &x {<<: *x0, a: 2}\nc2: *x\nm3: &z\n  << :\n    - e:\n        <<:\n          - *x0\n          - *x\n          - *x0\n        g: 4\n      <<:\n        h: 5\n  g: 3\nm4: &l4 [*x0, *x0, *x0]\n",
+        "{m0={},m1={b={h=1~1}},m2={a=2~2},c2={a=2~2},m3={g=3~3,e={g=4~4,a=2~2},h=5~5},m4=[{},{},{}]}");
+  Merge("m0: &l0 [{<< : [{}], g: 1}, {? << : {e: 2, a: 3, f: 4}}, {a: 5, g: {}}]\nm1: &y\n  d: 6\n  <<:\n    g: 7\n    a: 8\nc1: *y\nm2: &x2\n  << : *y\nm3: &y\n  g: 9\n  <<: *x2\n  f: 10\nc3: *y\nm4: &y\n  h: 11\n  d: 12\nm5: &z\n  h: 13\n  ? <<\n  : *x2\n  e: 14\nc5: *z\n",
+        "{m0=[{g=1~1},{e=2~2,a=3~3,f=4~4},{a=5~5,g={}}],m1={d=6~6,g=7~7,a=8~8},c1={d=6~6,g=7~7,a=8~8},m2={d=6~6,g=7~7,a=8~8},m3={g=9~9,f=10~10,d=6~6,a=8~8},c3={g=9~9,f=10~10,d=6~6,a=8~8},m4={h=11~11,d=12~12},m5={h=13~13,e=14~14,d=6~6,g=7~7,a=8~8},c5={h=13~13,e=14~14,d=6~6,g=7~7,a=8~8}}");
+  Merge("m0: &y {<<: [{h: 1}]}\nm1: &z\n  <<: *y\n  g: 2\n  d: 3\n  e: 4\nm2: &x {<<: [*y], e: {e: 5, a: 6}, a: 7}\nm3: &x3\n  g:\n    g: 8\n    h: 9\n  <<: *y\nc3: *x3\nm4: &x4\n  <<: {}\n  d: 10\nc4: *x4\nm5: &x5\n  g: 11\n  h: 12\n  <<:\n    - *x4\n    - *y\n",
+        "{m0={h=1~1},m1={g=2~2,d=3~3,e=4~4,h=1~1},m2={e={e=5~5,a=6~6},a=7~7,h=1~1},m3={g={g=8~8,h=9~9},h=1~1},c3={g={g=8~8,h=9~9},h=1~1},m4={d=10~10},c4={d=10~10},m5={g=11~11,h=12~12,d=10~10}}");
+  Merge("m0: &x {<<: {<<: {h: 1, <<: {? << : {b: 4, g: 5}}, c: 2, b: 3}}, c: {}}\nm1: &x1 {c: 6}\nc1: *x1\nm2: &y\n  e: 7\nm3: &x3\n  h: 8\n  <<: *y\n",
+        "{m0={c={},h=1~1,b=3~3,g=5~5},m1={c=6~6},c1={c=6~6},m2={e=7~7},m3={h=8~8,e=7~7}}");
+  Merge("m0: &y\n  h: 1\n  << :\n    b:\n      << :\n        - b: 3\n        - h: 4\n      c: 2\n    e: 5\nm1: &l1 []\nm3: &l3 {<< : *l1, d: 6}\n",
+        "{m0={h=1~1,b={c=2~2,b=3~3,h=4~4},e=5~5},m1=[],m3={d=6~6}}");
+  Merge("m0: &x\n  << :\n    f: 1\n    b: 2\nm1: &x1\n  b:\n    a: {g: 3, b: 4, f: 5}\n    c: 6\n    ? <<\n    :\n      - *x\n      - <<:\n          h: 12\n        e: 9\n        c: 10\n        g: 11\n    d:\n      d: 7\n      << : *x\n      b: 8\n  <<:\n    - *x\n",
+        "{m0={f=1~1,b=2~2},m1={b={a={g=3~3,b=4~4,f=5~5},c=6~6,d={d=7~7,b=8~8,f=1~1},f=1~1,b=2~2,e=9~9,g=11~11,h=12~12},f=1~1}}");
+  Merge("m0: &x0\n  h: 1\n  ? <<\n  :\n    e: 2\nm1: &y\n  d:\n    g: 3\n    e: 4\n  f:\n    <<: *x0\n    h: 5\n  <<: *x0\nm2: &y {<<: [], d: 6, b: 7}\nm3: &l3 {f: 8, b: {f: 9, g: 10, d: 11}, g: 12}\nm4: &z {h: 13, b: 14, << : [*x0, *y, *y], f: 15}\n",
+        "{m0={h=1~1,e=2~2},m1={d={g=3~3,e=4~4},f={h=5~5,e=2~2},h=1~1,e=2~2},m2={d=6~6,b=7~7},m3={f=8~8,b={f=9~9,g=10~10,d=11~11},g=12~12},m4={h=13~13,b=14~14,f=15~15,e=2~2,d=6~6}}");
+  Merge("m0: &x\n  <<:\n    - e:\n        <<:\n          << : [{? << : [{b: 2}, {a: 3, e: 4, ? << : {}}, {g: 5, a: 6}]}]\n    - d:\n        h: 7\n        b: 8\n        a: 9\n    - h: 10\n      b:\n        d: 11\n      c: 12\n  c: 1\nm1: &y {? << : [], a: {? << : [], b: 13, d: 14, c: 15}}\nm2: &x\n  f:\n    c: 16\nc2: *x\n",
+        "{m0={c=1~1,e={b=2~2,a=3~3,e=4~4,g=5~5},d={h=7~7,b=8~8,a=9~9},h=10~10,b={d=11~11}},m1={a={b=13~13,d=14~14,c=15~15}},m2={f={c=16~16}},c2={f={c=16~16}}}")
+END Cases12;
+
+PROCEDURE All*(Case, Merge: Check);
+BEGIN
+  Cases0(Case, Merge); Cases1(Case, Merge); Cases2(Case, Merge); Cases3(Case, Merge); Cases4(Case, Merge); Cases5(Case, Merge); Cases6(Case, Merge); Cases7(Case, Merge); Cases8(Case, Merge); Cases9(Case, Merge); Cases10(Case, Merge); Cases11(Case, Merge); Cases12(Case, Merge)
+END All;
+END Cases.

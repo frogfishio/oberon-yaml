@@ -1,0 +1,503 @@
+MODULE YAML;
+(* Writing one document in block style. The calls have no status: the builder
+   keeps the first failure, and Finish returns it. A text is written without
+   quotes only if every reader, of YAML 1.1 too, takes it for that text. *)
+IMPORT Math, Strings := Text;
+
+CONST
+  WideKey = 1000;   (* LIMITS.md#width-of-a-key. Longer keys get a ?, see MaxKey. *)
+
+TYPE
+  (** Makes a document, call by call. A new one is empty and ready. The calls give no status: `Finish` says whether they fitted
+      together. *)
+  Builder* = RECORD
+    failed, reason, depth: INTEGER;             (* The first mistake. *)
+    calls, call: INTEGER; path: STRING;        (* How many there were, and where it was. *)
+    most: INTEGER; limited: BOOLEAN;           (* The bytes that the document may have. *)
+    line: BOOLEAN;                             (* All on one line, with brackets. *)
+    step: INTEGER;                             (* Spaces for each level, or 0 for the usual 2. *)
+    out: Gather;
+    maps: ARRAY MaxDepth + 2 OF BOOLEAN;       (* The open containers, from 1. *)
+    counts: ARRAY MaxDepth + 2 OF INTEGER;     (* The entries so far. counts[0] is 1 when the document has its value. *)
+    keys: ARRAY MaxDepth + 2 OF STRING;        (* The last key of a map. *)
+    keyed: BOOLEAN;                            (* A key waits for its value. *)
+    inline: BOOLEAN                            (* The innermost container starts on the line of its - . *)
+  END;
+
+(** Forget the document and start again. A new Builder does not need it. A limit stays. *)
+PROCEDURE Reset*(VAR b: Builder);
+VAR fresh: Builder;
+BEGIN fresh.most := b.most; fresh.limited := b.limited; b := fresh
+END Reset;
+
+(* The innermost container that is open, as Path gives it. *)
+PROCEDURE Where(b: Builder): STRING;
+VAR s: STRING; i: INTEGER;
+BEGIN
+  FOR i := 1 TO b.depth - 1 DO
+    IF ~b.maps[i] THEN s := s + ("[" + Strings.FromInt(b.counts[i] - 1) + "]")
+    ELSIF i = 1 THEN s := Quote(b.keys[i])
+    ELSE s := s + ("." + Quote(b.keys[i])) END
+  END
+RETURN s
+END Where;
+
+PROCEDURE Mistake(VAR b: Builder; code, reason: INTEGER);
+BEGIN IF b.failed = Ok THEN b.failed := code; b.reason := reason; b.call := b.calls; b.path := Where(b) END
+END Mistake;
+
+(* At the end of each call that writes. One line end is still to come. *)
+PROCEDURE CheckSize(VAR b: Builder);
+BEGIN IF b.limited & (b.counts[0] > 0) & (Size(b.out) >= b.most) THEN Mistake(b, TooLarge, LongDocument) END
+END CheckSize;
+
+PROCEDURE Indent(VAR b: Builder; levels: INTEGER);
+VAR i, step: INTEGER;
+BEGIN step := b.step; IF step = 0 THEN step := 2 END; FOR i := 1 TO step * levels DO Put(b.out, 32) END   (* LIMITS.md#steps-to-the-right *)
+END Indent;
+
+(* The start of the next entry of the innermost container. *)
+PROCEDURE StartEntry(VAR b: Builder);
+VAR i: INTEGER;
+BEGIN
+  IF b.line THEN IF b.counts[b.depth] > 0 THEN PutWords(b.out, ", ") END
+  ELSIF b.inline THEN Put(b.out, 32); FOR i := 3 TO b.step DO Put(b.out, 32) END; b.inline := FALSE
+  ELSE
+    IF (b.counts[b.depth] > 0) OR (b.depth > 1) THEN Put(b.out, 10) END;
+    Indent(b, b.depth - 1)
+  END;
+  INC(b.counts[b.depth])
+END StartEntry;
+
+(* Make room for one value: write its - , or see that it has its key. *)
+PROCEDURE StartValue(VAR b: Builder);
+BEGIN
+  IF b.failed = Ok THEN
+    IF b.depth = 0 THEN IF b.counts[0] > 0 THEN Mistake(b, InvalidState, IsWhole) ELSE b.counts[0] := 1 END
+    ELSIF b.maps[b.depth] THEN IF ~b.keyed THEN Mistake(b, InvalidState, WantsKey) END; b.keyed := FALSE
+    ELSE StartEntry(b); IF ~b.line THEN Put(b.out, ORD("-")) END END
+  END
+END StartValue;
+
+(* The blank after a - or a : *)
+PROCEDURE PutBlank(VAR b: Builder);
+BEGIN IF (b.depth > 0) & (~b.line OR b.maps[b.depth]) THEN Put(b.out, 32) END
+END PutBlank;
+
+(* A scalar in the line of its - or its key. *)
+PROCEDURE PutWord(VAR b: Builder; word: STRING);
+BEGIN
+  StartValue(b);
+  IF b.failed = Ok THEN PutBlank(b); PutWords(b.out, word) END
+END PutWord;
+
+PROCEDURE IsLetter(c: INTEGER): BOOLEAN;
+RETURN (c >= 97) & (c <= 122) OR (c >= 65) & (c <= 90)
+END IsLetter;
+
+(* Words that some reader takes for something else than a text. *)
+PROCEDURE IsTaken(s: STRING): BOOLEAN;
+VAR low: STRING;
+BEGIN low := Strings.LowerASCII(s)
+RETURN (low = "y") OR (low = "n") OR (low = "yes") OR (low = "no") OR (low = "on") OR (low = "off") OR
+       (low = "true") OR (low = "false") OR (low = "null") OR (low = "nan") OR (low = "inf") OR (low = "infinity")
+END IsTaken;
+
+(* It starts with a letter or / and has no character that could mean something
+   where it stands. That is less than YAML allows. *)
+PROCEDURE CanBePlain(b: Builder; s: STRING): BOOLEAN;
+VAR i, c: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (LEN(s) > 0) & (LEN(s) <= WideKey) & (IsLetter(ORD(s[0])) OR (s[0] = "/")) & (s[LEN(s) - 1] # " ") & ~IsTaken(s); i := 1;
+  WHILE ok & (i < LEN(s)) DO
+    c := ORD(s[i]);
+    ok := IsLetter(c) OR (c >= 48) & (c <= 57) OR (c = 32) OR (c = ORD("_")) OR (c = ORD("-")) OR (c = ORD(".")) OR (c = ORD("/")) OR
+          (c = ORD("+")) OR (c = ORD("@")) OR (c = ORD("(")) OR (c = ORD(")")) OR ~b.line & (c = ORD(",")) OR (c >= 0A1H) & (c < 0D800H) & ~IsUnsafe(c) OR
+          ~b.line & (c = ORD(":")) & (i + 1 < LEN(s)) & (s[i + 1] = "/");
+    INC(i)
+  END
+RETURN ok
+END CanBePlain;
+
+(* Every reader gives back exactly these lines from a literal text: several
+   lines, the first one neither empty nor with a blank in front, no line of
+   blanks alone, and nothing that needs an escape. *)
+PROCEDURE CanBeLiteral(s: STRING): BOOLEAN;
+VAR i, c: INTEGER; ok, blank, several: BOOLEAN;
+BEGIN
+  ok := (LEN(s) > 0) & (s[0] > " "); blank := FALSE; several := FALSE; i := 0;
+  WHILE ok & (i < LEN(s)) DO
+    c := ORD(s[i]);
+    IF c = 10 THEN ok := ~blank; several := TRUE
+    ELSE
+      ok := (c = 9) OR ~IsUnsafe(c);
+      IF (i = 0) OR (s[i - 1] = "\n") THEN blank := (c = 32) OR (c = 9) ELSE blank := blank & ((c = 32) OR (c = 9)) END
+    END;
+    INC(i)
+  END
+RETURN ok & several & ~blank
+END CanBeLiteral;
+
+(* In double quotes, on one line. *)
+PROCEDURE Escaped(s: STRING): STRING;
+VAR g: Gather; i, c: INTEGER; digits: STRING; whole: BYTES;
+BEGIN
+  Put(g, ORD("\""));
+  FOR i := 0 TO LEN(s) - 1 DO
+    c := ORD(s[i]);
+    IF (c = ORD("\"")) OR (c = ORD("\\")) THEN Put(g, ORD("\\")); Put(g, c)
+    ELSIF c = 10 THEN PutWords(g, "\\n")
+    ELSIF c = 9 THEN PutWords(g, "\\t")
+    ELSIF c = 13 THEN PutWords(g, "\\r")
+    ELSIF IsUnsafe(c) THEN
+      digits := "000" + Strings.FromIntBase(c, 16); ASSERT(Strings.Substr(digits, LEN(digits) - 4, 4, digits));
+      PutWords(g, "\\u" + digits)
+    ELSE PutScalar(g, c) END
+  END;
+  Put(g, ORD("\"")); whole := Gathered(g)
+RETURN Decoded(whole, 0, LEN(whole))
+END Escaped;
+
+PROCEDURE Literal(VAR b: Builder; s: STRING);
+VAR i, size: INTEGER;
+BEGIN
+  StartValue(b);
+  IF b.failed = Ok THEN
+    IF b.depth > 0 THEN Put(b.out, 32) END;
+    Put(b.out, ORD("|")); size := LEN(s);
+    IF s[size - 1] # "\n" THEN Put(b.out, ORD("-")) ELSIF s[size - 2] = "\n" THEN Put(b.out, ORD("+")) END;
+    (* The last line end is the one that every entry gets from what follows it. *)
+    IF s[size - 1] = "\n" THEN DEC(size) END;
+    FOR i := 0 TO size - 1 DO
+      IF (i = 0) OR (s[i - 1] = "\n") THEN
+        Put(b.out, 10);
+        IF s[i] # "\n" THEN Indent(b, Math.Max(b.depth, 1)) END
+      END;
+      IF s[i] # "\n" THEN PutScalar(b.out, ORD(s[i])) END
+    END;
+    IF s[size - 1] = "\n" THEN Put(b.out, 10) END
+  END
+END Literal;
+
+(* ---- Values: the element of an array, or what follows a key, or the whole document ---- *)
+
+(* The shortest number that reads back as the same REAL. It always has a point,
+   and a sign in its exponent, as YAML 1.1 wants. *)
+PROCEDURE RealText(x: REAL): STRING;
+VAR s, digits, exponent: STRING;
+BEGIN
+  IF x # x THEN s := ".nan"
+  ELSIF x - x # 0.0 THEN s := ".inf"; IF x < 0.0 THEN s := "-.inf" END
+  ELSE
+    s := Strings.FromReal(x);
+    IF ~Strings.Cut(s, "E", digits, exponent) & ~Strings.Cut(s, "e", digits, exponent) THEN digits := s; exponent := "" END;
+    IF ~Strings.Contains(digits, ".") THEN digits := digits + ".0" END;
+    IF LEN(exponent) > 0 THEN
+      IF (exponent[0] # "-") & (exponent[0] # "+") THEN exponent := "+" + exponent END;
+      exponent := "e" + exponent
+    END;
+    s := digits + exponent
+  END
+RETURN s
+END RealText;
+
+(* A number as YAML writes it, for example one that no INTEGER or REAL holds.
+   Syntax for anything else. *)
+PROCEDURE Number1(VAR b: Builder; digits: STRING);
+VAR kind, number: INTEGER; big: BOOLEAN;
+BEGIN
+  Resolve(Encoded(digits), kind, number, big);
+  IF (kind = Integer) OR (kind = Float) THEN PutWord(b, digits) ELSE Mistake(b, Syntax, NoNumber) END
+END Number1;
+
+(* Without quotes where that is safe. Several lines become a literal text, if
+   nothing in them needs an escape. After a mistake it costs nothing. *)
+PROCEDURE Text1(VAR b: Builder; x: STRING);
+BEGIN
+  IF b.failed = Ok THEN
+    IF CanBePlain(b, x) THEN PutWord(b, x) ELSIF ~b.line & CanBeLiteral(x) THEN Literal(b, x) ELSE PutWord(b, Escaped(x)) END
+  END
+END Text1;
+
+(* ---- Containers ---- *)
+
+PROCEDURE Begin(VAR b: Builder; map: BOOLEAN);
+VAR inArray: BOOLEAN;
+BEGIN
+  (* Parse lets one more be open than its limit, if that one is empty. Finish
+     refuses what is deeper. *)
+  IF b.depth > MaxDepth THEN Mistake(b, TooLarge, TooDeep) END;
+  inArray := (b.depth > 0) & ~b.maps[b.depth];
+  StartValue(b);
+  IF b.failed = Ok THEN
+    IF b.line THEN PutBlank(b); IF map THEN Put(b.out, ORD("{")) ELSE Put(b.out, ORD("[")) END END;
+    INC(b.depth); b.maps[b.depth] := map; b.counts[b.depth] := 0; b.inline := inArray & ~b.line
+  END
+END Begin;
+
+PROCEDURE End(VAR b: Builder; map: BOOLEAN);
+BEGIN
+  IF (b.depth = 0) OR (b.maps[b.depth] # map) THEN IF map THEN Mistake(b, InvalidState, NoOpenMap) ELSE Mistake(b, InvalidState, NoOpenArray) END
+  ELSIF b.keyed THEN Mistake(b, InvalidState, KeyAlone) END;
+  IF b.failed = Ok THEN
+    IF b.counts[b.depth] = 0 THEN
+      IF ~b.line & (b.depth > 1) THEN Put(b.out, 32) END;
+      IF b.line THEN (* only the end is missing *) ELSIF map THEN PutWords(b.out, "{}") ELSE PutWords(b.out, "[]") END;
+      b.inline := FALSE
+    END;
+    IF b.line THEN IF map THEN Put(b.out, ORD("}")) ELSE Put(b.out, ORD("]")) END END;
+    DEC(b.depth)
+  END
+END End;
+
+(* word is key as it is written. *)
+PROCEDURE PutKeyWord(VAR b: Builder; key, word: STRING);
+BEGIN
+  IF (b.depth = 0) & (b.counts[0] > 0) THEN Mistake(b, InvalidState, IsWhole)
+  ELSIF (b.depth = 0) OR ~b.maps[b.depth] THEN Mistake(b, InvalidState, NotInMap)
+  ELSIF b.keyed THEN Mistake(b, InvalidState, KeyAlone) END;
+  IF b.failed = Ok THEN
+    StartEntry(b);
+    IF LEN(word) <= WideKey THEN PutWords(b.out, word)
+    ELSE
+      PutWords(b.out, "? "); PutWords(b.out, word); IF b.line THEN Put(b.out, 32) ELSE Put(b.out, 10); Indent(b, b.depth - 1) END
+    END;
+    Put(b.out, ORD(":")); b.keyed := TRUE; b.keys[b.depth] := key
+  END
+END PutKeyWord;
+
+(* A key as it is written. Quotes are not enough for <<: some readers of YAML 1.1
+   merge it all the same, and the key would be lost without a word. A tag says
+   that it is a text. *)
+PROCEDURE KeyWord(b: Builder; key: STRING): STRING;
+VAR word: STRING;
+BEGIN
+  word := key; IF key = "<<" THEN word := "!!str \"<<\"" ELSIF ~CanBePlain(b, key) THEN word := Escaped(key) END
+RETURN word
+END KeyWord;
+
+PROCEDURE Key1(VAR b: Builder; key: STRING);
+BEGIN IF b.failed = Ok THEN PutKeyWord(b, key, KeyWord(b, key)) END
+END Key1;
+
+(* ---- Values of a document ---- *)
+
+(* The text of a scalar that is no String, so that it reads back with the same
+   kind and source. An odd one, such as 7 for a float, gets its tag. *)
+PROCEDURE Word(source: STRING; kind: INTEGER; key: BOOLEAN): STRING;
+VAR found, number: INTEGER; big: BOOLEAN; s: STRING;
+BEGIN
+  Resolve(Encoded(source), found, number, big); s := source;
+  IF (kind = Null) & (LEN(source) = 0) & ~key THEN s := "null"
+  ELSIF (found # kind) OR (LEN(source) = 0) THEN
+    IF kind = Float THEN s := "!!float " + source ELSE s := "!!null \"\"" END
+  END
+RETURN s
+END Word;
+
+(* It stops at the first mistake: a short document can have a long text many
+   times, and beyond the limit none of them may cost anything. *)
+PROCEDURE WriteValue(VAR b: Builder; v: Value);
+VAR item: Value; i, kind: INTEGER;
+BEGIN
+  i := 0;
+  CASE Kind(v) OF
+    Map:
+      Begin(b, TRUE);
+      WHILE (b.failed = Ok) & Next(v, i, item) DO
+        kind := Field(item, item.at, KindAt) DIV KeyKind;
+        IF kind = String THEN Key1(b, Key(item)) ELSE PutKeyWord(b, Key(item), Word(Key(item), kind, TRUE)) END;
+        WriteValue(b, item)
+      END;
+      End(b, TRUE)
+  | Array: Begin(b, FALSE); WHILE (b.failed = Ok) & Next(v, i, item) DO WriteValue(b, item) END; End(b, FALSE)
+  | String: Text1(b, TextOr(v, "", ""))
+  ELSE PutWord(b, Word(Decoded(v.text, Field(v, v.at, FirstAt), Field(v, v.at, CountAt)), Kind(v), FALSE)) END;
+  CheckSize(b)
+END WriteValue;
+
+PROCEDURE Value1(VAR b: Builder; v: Value);
+BEGIN IF Kind(v) = None THEN Mistake(b, InvalidState, IsNone) ELSE WriteValue(b, v) END
+END Value1;
+
+(* ---- The calls: the element of an array, or what follows a key, or the whole document ---- *)
+
+(** Start a map, `name: demo`. Its entries come from the calls that start with `Put`, or from `AddKey` and then one value. Every
+    `BeginMap` needs its `EndMap`.
+
+    These calls give no status. The Builder keeps the first mistake and ignores every call after it. `Finish` names it, with the
+    number of the call. *)
+PROCEDURE BeginMap*(VAR b: Builder);
+BEGIN INC(b.calls); Begin(b, TRUE); CheckSize(b)
+END BeginMap;
+
+(** End the map that was started last. *)
+PROCEDURE EndMap*(VAR b: Builder);
+BEGIN INC(b.calls); End(b, TRUE); CheckSize(b)
+END EndMap;
+
+(** Start an array. Its elements come from the calls that start with `Add`, or are maps and arrays. *)
+PROCEDURE BeginArray*(VAR b: Builder);
+BEGIN INC(b.calls); Begin(b, FALSE); CheckSize(b)
+END BeginArray;
+
+(** End the array that was started last. *)
+PROCEDURE EndArray*(VAR b: Builder);
+BEGIN INC(b.calls); End(b, FALSE); CheckSize(b)
+END EndArray;
+
+(** Write only a key. The next call has to give its value, for example `BeginArray`. Any text can be a key, and gets quotes if it
+    needs them. A key that is there twice is found by `Finish`. *)
+PROCEDURE AddKey*(VAR b: Builder; key: STRING);
+BEGIN INC(b.calls); Key1(b, key); CheckSize(b)
+END AddKey;
+
+(** Add a text. It has no quotes only where every reader takes it for that text, also one of YAML 1.1: "no" and "1.0" get them.
+    Several lines become a literal text with |, if nothing in them needs an escape. *)
+PROCEDURE AddText*(VAR b: Builder; x: STRING);
+BEGIN INC(b.calls); Text1(b, x); CheckSize(b)
+END AddText;
+
+(** Add a whole number. *)
+PROCEDURE AddInt*(VAR b: Builder; x: INTEGER);
+BEGIN INC(b.calls); PutWord(b, Strings.FromInt(x)); CheckSize(b)
+END AddInt;
+
+(** Add a float, in the shortest form that reads back as the same REAL, always with a point: 3.0 stays a float. Infinity is .inf,
+    and what is not a number is .nan *)
+PROCEDURE AddReal*(VAR b: Builder; x: REAL);
+BEGIN INC(b.calls); PutWord(b, RealText(x)); CheckSize(b)
+END AddReal;
+
+(** Add true or false. *)
+PROCEDURE AddBool*(VAR b: Builder; x: BOOLEAN);
+BEGIN INC(b.calls); PutWord(b, Strings.FromBool(x)); CheckSize(b)
+END AddBool;
+
+(** Add a null. *)
+PROCEDURE AddNull*(VAR b: Builder);
+BEGIN INC(b.calls); PutWord(b, "null"); CheckSize(b)
+END AddNull;
+
+(** Add a number as you wrote it, such as 0x1F or 1.10, also one that no INTEGER or REAL holds. A reader of YAML 1.1 may
+    take it for something else, such as 012 for 10 and 1e3 for a text. Syntax for anything else. *)
+PROCEDURE AddNumber*(VAR b: Builder; digits: STRING);
+BEGIN INC(b.calls); Number1(b, digits); CheckSize(b)
+END AddNumber;
+
+(** Add a value of a document with everything in it. What an alias named is written as a copy. *)
+PROCEDURE AddValue*(VAR b: Builder; v: Value);
+BEGIN INC(b.calls); Value1(b, v); CheckSize(b)
+END AddValue;
+
+(*! Which of the two texts is the key? The first, as in the file. Exchanged, the call compiles and Finish gives Ok. *)
+(** Write a key and a text. *)
+PROCEDURE PutText*(VAR b: Builder; key, x: STRING);
+BEGIN INC(b.calls); Key1(b, key); Text1(b, x); CheckSize(b)
+END PutText;
+
+(** Write a key and a whole number. *)
+PROCEDURE PutInt*(VAR b: Builder; key: STRING; x: INTEGER);
+BEGIN INC(b.calls); Key1(b, key); PutWord(b, Strings.FromInt(x)); CheckSize(b)
+END PutInt;
+
+(** Write a key and a float, as `AddReal` writes it. *)
+PROCEDURE PutReal*(VAR b: Builder; key: STRING; x: REAL);
+BEGIN INC(b.calls); Key1(b, key); PutWord(b, RealText(x)); CheckSize(b)
+END PutReal;
+
+(** Write a key and true or false. *)
+PROCEDURE PutBool*(VAR b: Builder; key: STRING; x: BOOLEAN);
+BEGIN INC(b.calls); Key1(b, key); PutWord(b, Strings.FromBool(x)); CheckSize(b)
+END PutBool;
+
+(** Write a key and a null. *)
+PROCEDURE PutNull*(VAR b: Builder; key: STRING);
+BEGIN INC(b.calls); Key1(b, key); PutWord(b, "null"); CheckSize(b)
+END PutNull;
+
+(** Write a key and a number as you wrote it. Syntax for anything else. *)
+PROCEDURE PutNumber*(VAR b: Builder; key, digits: STRING);
+BEGIN INC(b.calls); Key1(b, key); Number1(b, digits); CheckSize(b)
+END PutNumber;
+
+(** Write a key and a value of a document, with everything in it. *)
+PROCEDURE PutValue*(VAR b: Builder; key: STRING; v: Value);
+BEGIN INC(b.calls); Key1(b, key); Value1(b, v); CheckSize(b)
+END PutValue;
+
+(** The document may have so many bytes in UTF-8, and no more. The call that goes beyond is the first mistake, with TooLarge. The
+    Builder writes nothing after it. It is checked after each value, also inside `AddValue`, so a document of a stranger that has a
+    long text behind many aliases cannot take much more memory than this. Without this call there is no limit but MaxBytes. It stays
+    for the documents after this one, and does not count as a call in `err.call`. *)
+PROCEDURE Limit*(VAR b: Builder; bytes: INTEGER);
+BEGIN ASSERT(bytes >= 0); b.most := bytes; b.limited := TRUE; CheckSize(b)
+END Limit;
+
+(* ---- The result ---- *)
+
+PROCEDURE FinishBoth(VAR b: Builder; VAR whole: BYTES; VAR doc: Value; VAR err: Error): INTEGER;
+VAR limits: Limits; back: Error; status: INTEGER;
+BEGIN
+  INC(b.calls); Blank(err, "");
+  IF b.keyed THEN Mistake(b, InvalidState, KeyAlone)
+  ELSIF b.depth > 0 THEN Mistake(b, InvalidState, StillOpen)
+  ELSIF b.counts[0] = 0 THEN Mistake(b, InvalidState, IsEmpty) END;
+  IF b.failed # Ok THEN Refuse(err, b.failed, b.reason); err.call := b.call; err.path := b.path
+  ELSE
+    Put(b.out, 10); whole := Gathered(b.out);
+    (* Reading it back finds equal keys. Its places are of a text that nobody has seen. *)
+    Defaults(limits); limits.bytes := MaxBytes; limits.depth := MaxDepth; limits.entries := MaxEntries; limits.text := MaxBytes;
+    status := ParseBytesWithin(whole, limits, doc, back);
+    IF status # Ok THEN Refuse(err, status, back.reason); err.key := back.key END
+  END;
+  Reset(b)
+RETURN err.code
+END FinishBoth;
+
+(** The document as the text of a file. The Builder is empty after it, whatever the status, and keeps only its `Limit`.
+
+    The status of the first mistake: err.call is the number of the call, counted from 1, with this one as the last, and err.path the
+    map or array where it was. InvalidState if the calls do not fit together, Syntax for an `AddNumber` that was no number,
+    Duplicate for a key that is there twice: err.key is its path. TooLarge beyond your `Limit`, MaxDepth or MaxBytes. `text` changes
+    only on Ok. `err` is always set. *)
+PROCEDURE Finish*(VAR b: Builder; VAR text: STRING; VAR err: Error): INTEGER;
+VAR whole: BYTES; doc: Value; status: INTEGER;
+BEGIN
+  status := FinishBoth(b, whole, doc, err);
+  IF status = Ok THEN text := Decoded(whole, 0, LEN(whole)) END
+RETURN status
+END Finish;
+
+(** The same as a document to read or change. `doc` changes only on Ok. *)
+PROCEDURE FinishValue*(VAR b: Builder; VAR doc: Value; VAR err: Error): INTEGER;
+VAR whole: BYTES;
+BEGIN RETURN FinishBoth(b, whole, doc, err)
+END FinishValue;
+
+(** The bytes of what `FormatIndented` gives, in UTF-8. *)
+PROCEDURE FormatBytes*(v: Value; spaces: INTEGER): BYTES;
+VAR b: Builder; result: BYTES;
+BEGIN
+  IF Kind(v) # None THEN
+    b.line := spaces <= 0; b.step := Math.Max(spaces, 2); WriteValue(b, v); ASSERT(b.failed = Ok);
+    IF ~b.line THEN Put(b.out, 10) END;
+    result := Gathered(b.out)
+  END
+RETURN result
+END FormatBytes;
+
+(** A value as YAML, with so many spaces for each level, at least 2, and a line end after the last line. With 0 it is all on one
+    line, with brackets and without that line end. Numbers keep the text that they had, and keys their kind. What an alias named is
+    written as a copy. Empty for a Value that nothing was read into. *)
+PROCEDURE FormatIndented*(v: Value; spaces: INTEGER): STRING;
+VAR data: BYTES;
+BEGIN data := FormatBytes(v, spaces)
+RETURN Decoded(data, 0, LEN(data))
+END FormatIndented;
+
+(** A value on one line: {name: demo, ports: [80, 443]} *)
+PROCEDURE Format*(v: Value): STRING;
+RETURN FormatIndented(v, 0)
+END Format;
+END YAML.

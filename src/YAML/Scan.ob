@@ -1,0 +1,324 @@
+MODULE YAML;
+(* Bytes, characters, lines and indentation. *)
+IMPORT Bytes, Managed := Bytes.Managed, Strings := Text, UTF8 := Text.UTF8;
+
+TYPE
+  Parser = RECORD
+    src: BYTES; at: INTEGER;
+    limits: Limits; entries, aliased, aliasedBytes: INTEGER;
+    status, reason, errorAt: INTEGER; clash: Node;
+    found, low, high: INTEGER;                 (* Numbers for the message. *)
+    lineStart, indent: INTEGER;                (* The current line, and how many spaces it starts with. *)
+    fresh: BOOLEAN;                            (* The next token is the first of its line. *)
+    tab: BOOLEAN;                              (* A tab is among the blanks just before it. *)
+    ended: BOOLEAN;                            (* The document ends here: a marker, or no more input. *)
+    bracket: INTEGER;                          (* The innermost open bracket. *)
+    closed, closedAt: INTEGER;                 (* The column of the collection that ended last, and where. *)
+    seen, line, column: INTEGER;               (* Line and column of the byte at seen. *)
+    root, newest: Node; branches: Branch; chunks: Chunk; blocks: Block;
+    used: INTEGER;                             (* How many bytes of the newest block. *)
+    made: INTEGER;                             (* How many of these there are. *)
+    anchors, handles: Branch
+  END;
+
+  Gather = RECORD done: BYTES; block: ARRAY 256 OF BYTE; used: INTEGER END;   (* LIMITS.md#blocks-for-copying *)
+
+(* ---- Bytes ---- *)
+
+(* Hand over the only reference, so that + can extend it in place. *)
+PROCEDURE Take(VAR data: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := data; data := empty
+RETURN result
+END Take;
+
+PROCEDURE Put(VAR g: Gather; b: INTEGER);
+BEGIN
+  IF g.used = LEN(g.block) THEN g.done := Take(g.done) + BYTES(g.block); g.used := 0 END;
+  g.block[g.used] := b; INC(g.used)
+END Put;
+
+PROCEDURE Gathered(VAR g: Gather): BYTES;
+VAR rest: BYTES;
+BEGIN
+  ASSERT(Managed.Freeze(g.block, g.used, rest) = Managed.Ok); g.used := 0;
+  IF LEN(g.done) > 0 THEN rest := Take(g.done) + rest END
+RETURN rest
+END Gathered;
+
+PROCEDURE Size(g: Gather): INTEGER;
+RETURN LEN(g.done) + g.used
+END Size;
+
+PROCEDURE PutPart(VAR g: Gather; data: BYTES; start, end: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := start TO end - 1 DO Put(g, data[i]) END
+END PutPart;
+
+PROCEDURE PutBytes(VAR g: Gather; data: BYTES);
+BEGIN PutPart(g, data, 0, LEN(data))
+END PutBytes;
+
+PROCEDURE PutScalar(VAR g: Gather; scalar: INTEGER);
+VAR code: ARRAY 4 OF BYTE; n, i: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  n := 0; ASSERT(UTF8.Encode(code, n, scalar) = UTF8.Ok);
+  FOR i := 0 TO n - 1 DO Put(g, code[i]) END
+END PutScalar;
+
+PROCEDURE PutWords(VAR g: Gather; s: STRING);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(s) - 1 DO
+    IF ORD(s[i]) < 128 THEN Put(g, ORD(s[i])) ELSE PutScalar(g, ORD(s[i])) END
+  END
+END PutWords;
+
+PROCEDURE Encoded(s: STRING): BYTES;
+VAR g: Gather;
+BEGIN PutWords(g, s)
+RETURN Gathered(g)
+END Encoded;
+
+(* The text of valid UTF-8. *)
+PROCEDURE Decoded(data: BYTES; start, count: INTEGER): STRING;
+VAR block: ARRAY 512 OF BYTE; part: Bytes.Range; piece, s: STRING; i, at, end: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  end := start + count;
+  WHILE start < end DO
+    part.start := 0; part.count := end - start;
+    IF part.count > LEN(block) THEN
+      part.count := LEN(block);
+      WHILE data[start + part.count] DIV 64 = 2 DO DEC(part.count) END   (* not inside a character *)
+    END;
+    FOR i := 0 TO part.count - 1 DO block[i] := data[start + i] END;
+    ASSERT(Strings.DecodeField(block, part, piece, at) = UTF8.Ok);
+    s := s + piece; INC(start, part.count)
+  END
+RETURN s
+END Decoded;
+
+(* The first byte that is not UTF-8, or -1. *)
+PROCEDURE BadByte(data: BYTES): INTEGER;
+VAR block: ARRAY 512 OF BYTE; part: Bytes.Range; i, start, at, bad, status: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  start := 0; bad := -1;
+  WHILE (bad < 0) & (start < LEN(data)) DO
+    part.start := 0; part.count := LEN(data) - start;
+    IF part.count > LEN(block) THEN
+      part.count := LEN(block); i := 0;
+      WHILE (i < 4) & (data[start + part.count] DIV 64 = 2) DO DEC(part.count); INC(i) END   (* LIMITS.md#fixed-by-the-standard *)
+    END;
+    FOR i := 0 TO part.count - 1 DO block[i] := data[start + i] END;
+    status := UTF8.Validate(block, part, at);
+    IF status # UTF8.Ok THEN bad := start + at END;
+    INC(start, part.count)
+  END
+RETURN bad
+END BadByte;
+
+(* The data is exactly that ASCII text. *)
+PROCEDURE Same(data: BYTES; word: STRING): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := LEN(data) = LEN(word); i := 0;
+  WHILE same & (i < LEN(word)) DO same := data[i] = ORD(word[i]); INC(i) END
+RETURN same
+END Same;
+
+(* ---- Characters ---- *)
+
+(* The byte that many places on, or -1 after the end. *)
+PROCEDURE Peek(p: Parser; ahead: INTEGER): INTEGER;
+VAR b: INTEGER;
+BEGIN b := -1; IF p.at + ahead < LEN(p.src) THEN b := p.src[p.at + ahead] END
+RETURN b
+END Peek;
+
+(* Only the first failure counts. *)
+PROCEDURE Fail(VAR p: Parser; status, reason, at: INTEGER);
+BEGIN IF p.status = Ok THEN p.status := status; p.reason := reason; p.errorAt := at END
+END Fail;
+
+PROCEDURE IsWhite(b: INTEGER): BOOLEAN;
+RETURN (b = 32) OR (b = 9)
+END IsWhite;
+
+PROCEDURE IsBreak(b: INTEGER): BOOLEAN;
+RETURN (b = 10) OR (b = 13)
+END IsBreak;
+
+(* A blank, a line end or the end of the input. *)
+PROCEDURE IsGap(b: INTEGER): BOOLEAN;
+RETURN IsWhite(b) OR IsBreak(b) OR (b < 0)
+END IsGap;
+
+(* , [ ] { } *)
+PROCEDURE IsFlowSign(b: INTEGER): BOOLEAN;
+RETURN (b = 44) OR (b = 91) OR (b = 93) OR (b = 123) OR (b = 125)
+END IsFlowSign;
+
+(* The size of the line end that many places on: 0, 1 or 2. [28] *)
+PROCEDURE BreakSize(p: Parser; ahead: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF (Peek(p, ahead) = 13) & (Peek(p, ahead + 1) = 10) THEN n := 2
+  ELSE n := ORD(IsBreak(Peek(p, ahead))) END
+RETURN n
+END BreakSize;
+
+(* A character that a plain text can go on with after a colon. [127] *)
+PROCEDURE IsSafe(p: Parser; ahead: INTEGER; flow: BOOLEAN): BOOLEAN;
+RETURN ~IsGap(Peek(p, ahead)) & ~(flow & IsFlowSign(Peek(p, ahead)))
+END IsSafe;
+
+(* The colon between a key and its value. *)
+PROCEDURE AtColon(p: Parser; flow: BOOLEAN): BOOLEAN;
+RETURN (Peek(p, 0) = ORD(":")) & ~IsSafe(p, 1, flow)
+END AtColon;
+
+(* One of - ? as an indicator: a gap follows. *)
+PROCEDURE AtSign(p: Parser; sign: CHAR): BOOLEAN;
+RETURN (Peek(p, 0) = ORD(sign)) & IsGap(Peek(p, 1))
+END AtSign;
+
+PROCEDURE AtMark(p: Parser; ahead: INTEGER): BOOLEAN;
+RETURN (Peek(p, ahead) = 0EFH) & (Peek(p, ahead + 1) = 0BBH) & (Peek(p, ahead + 2) = 0BFH)
+END AtMark;
+
+(* The size of the character here, which is not a line end. Outside quotes it
+   must be printable [1], in quotes it may be any but a control character [2]. *)
+PROCEDURE Width(VAR p: Parser; quoted: BOOLEAN): INTEGER;
+VAR b, n, code: INTEGER; valid: BOOLEAN;
+BEGIN
+  b := Peek(p, 0);
+  IF b < 128 THEN n := 1; valid := (b >= 32) & (quoted OR (b # 127)) OR (b = 9)   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF b < 0E0H THEN n := 2; code := (b - 0C0H) * 64 + Peek(p, 1) - 128; valid := quoted OR (code >= 0A0H) OR (code = 85H)   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF b < 0F0H THEN   (* LIMITS.md#fixed-by-the-standard *)
+    n := 3; code := ((b - 0E0H) * 64 + Peek(p, 1) - 128) * 64 + Peek(p, 2) - 128; valid := quoted OR (code < 0FFFEH);   (* LIMITS.md#fixed-by-the-standard *)
+    IF ~quoted & (code = 0FEFFH) THEN Fail(p, Syntax, Mark, p.at) END
+  ELSE n := 4; valid := TRUE END;
+  IF ~valid THEN Fail(p, Syntax, Control, p.at) END
+RETURN n
+END Width;
+
+(* Characters that could break or disguise a line of a log. *)
+PROCEDURE IsUnsafe(c: INTEGER): BOOLEAN;
+RETURN (c < 32) OR (c >= 127) & (c < 160) OR (c = 61CH) OR (c >= 200EH) & (c <= 200FH) OR (c >= 2028H) & (c <= 202EH) OR
+       (c >= 2066H) & (c <= 2069H) OR (c = 0FEFFH) OR (c = 0FFFEH) OR (c = 0FFFFH)
+END IsUnsafe;
+
+PROCEDURE DigitOf(b, base: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := -1;
+  IF (b >= 48) & (b <= 57) THEN n := b - 48
+  ELSIF (b >= 65) & (b <= 70) THEN n := b - 55
+  ELSIF (b >= 97) & (b <= 102) THEN n := b - 87 END;
+  IF n >= base THEN n := -1 END
+RETURN n
+END DigitOf;
+
+(* A letter, a digit or -. [38] *)
+PROCEDURE IsWord(b: INTEGER): BOOLEAN;
+RETURN (b >= 97) & (b <= 122) OR (b >= 65) & (b <= 90) OR (b >= 48) & (b <= 57) OR (b = 45)
+END IsWord;
+
+(* ---- Lines ---- *)
+
+(* Move the line and column on to the byte at. *)
+PROCEDURE Locate(VAR p: Parser; at: INTEGER);
+VAR b: INTEGER;
+BEGIN
+  IF (at < p.seen) OR (p.line = 0) THEN
+    p.seen := 0; p.line := 1; p.column := 1;
+    IF (LEN(p.src) >= 3) & (p.src[0] = 0EFH) & (p.src[1] = 0BBH) & (p.src[2] = 0BFH) THEN p.seen := 3 END   (* LIMITS.md#fixed-by-the-standard *)
+  END;
+  WHILE p.seen < at DO
+    b := p.src[p.seen]; INC(p.seen);
+    IF (b = 10) OR (b = 13) & ((p.seen = LEN(p.src)) OR (p.src[p.seen] # 10)) THEN INC(p.line); p.column := 1
+    ELSIF b DIV 64 # 2 THEN INC(p.column) END
+  END
+END Locate;
+
+(* --- or ... at the start of a line, with a gap behind it. [206] *)
+PROCEDURE IsMarker(p: Parser; ahead: INTEGER): BOOLEAN;
+VAR b: INTEGER;
+BEGIN b := Peek(p, ahead)
+RETURN ((b = ORD("-")) OR (b = ORD("."))) & (Peek(p, ahead + 1) = b) & (Peek(p, ahead + 2) = b) & IsGap(Peek(p, ahead + 3))
+END IsMarker;
+
+PROCEDURE SpacesAt(p: Parser; ahead: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; WHILE Peek(p, ahead + n) = 32 DO INC(n) END
+RETURN n
+END SpacesAt;
+
+(* A line starts here. *)
+PROCEDURE BeginLine(VAR p: Parser);
+BEGIN
+  p.lineStart := p.at; p.fresh := TRUE; p.tab := FALSE;
+  p.ended := (p.at >= LEN(p.src)) OR IsMarker(p, 0);
+  p.indent := SpacesAt(p, 0)
+END BeginLine;
+
+PROCEDURE SkipComment(VAR p: Parser);
+BEGIN WHILE (p.status = Ok) & (Peek(p, 0) >= 0) & ~IsBreak(Peek(p, 0)) DO INC(p.at, Width(p, FALSE)) END
+END SkipComment;
+
+(* Blanks, comments and line ends up to the next token. Does nothing if that is
+   here already. *)
+PROCEDURE Skip(VAR p: Parser);
+VAR from, n: INTEGER; more: BOOLEAN;
+BEGIN
+  more := ~p.ended;
+  WHILE more & (p.status = Ok) DO
+    from := p.at;
+    IF IsWhite(Peek(p, 0)) THEN
+      p.tab := FALSE; WHILE IsWhite(Peek(p, 0)) DO p.tab := p.tab OR (Peek(p, 0) = 9); INC(p.at) END
+    END;
+    IF (Peek(p, 0) = ORD("#")) & ((p.at > from) OR (p.at = p.lineStart)) THEN SkipComment(p) END;
+    n := BreakSize(p, 0);
+    IF n > 0 THEN INC(p.at, n); BeginLine(p); more := ~p.ended
+    ELSE more := FALSE; IF p.at >= LEN(p.src) THEN p.ended := TRUE END END
+  END
+END Skip;
+
+(* The number of blanks from here on, in this line. *)
+PROCEDURE Blanks(p: Parser): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; WHILE IsWhite(Peek(p, n)) DO INC(n) END
+RETURN n
+END Blanks;
+
+(* Nothing but a comment may follow on the line of a value. [79] *)
+PROCEDURE FinishLine(VAR p: Parser; otherwise: INTEGER);
+BEGIN
+  Skip(p);
+  IF ~p.ended & ~p.fresh THEN
+    IF Peek(p, 0) = ORD("#") THEN Fail(p, Syntax, CommentSpace, p.at) ELSE Fail(p, Syntax, otherwise, p.at) END
+  END
+END FinishLine;
+
+(* From the end of a line of text to the next line that is not empty. start is
+   where that line starts, content its first character that is no blank, and
+   empty the number of lines between. TRUE if the text can go on there: with at
+   least indent spaces, and neither a marker nor the end of the input. [74]
+   A line of blanks alone counts as empty, whatever they are. *)
+PROCEDURE NextLine(p: Parser; indent: INTEGER; VAR start, content, empty: INTEGER): BOOLEAN;
+VAR at, from: INTEGER; more: BOOLEAN;
+BEGIN
+  at := Blanks(p); from := 0; empty := -1; more := BreakSize(p, at) > 0;
+  ASSERT(more);
+  WHILE more DO
+    INC(at, BreakSize(p, at)); INC(empty); from := at;
+    IF IsMarker(p, at) THEN more := FALSE
+    ELSE
+      WHILE IsWhite(Peek(p, at)) DO INC(at) END;
+      more := BreakSize(p, at) > 0
+    END
+  END;
+  start := p.at + from; content := p.at + at
+RETURN (content < LEN(p.src)) & ~IsMarker(p, from) & (SpacesAt(p, from) >= indent)
+END NextLine;
+END YAML.

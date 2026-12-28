@@ -1,0 +1,122 @@
+MODULE Numbers;
+(* The numbers of a second reader: whole numbers of any size, and the double that
+   is nearest to a decimal fraction, by long division. Slow and small. *)
+IMPORT Text;
+
+CONST
+  Limb = 16777216; Limbs = 200;       (* 4800 bits. *)
+
+TYPE
+  Big = RECORD n: INTEGER; d: ARRAY Limbs OF INTEGER END;
+
+PROCEDURE Trim(VAR a: Big);
+BEGIN WHILE (a.n > 0) & (a.d[a.n - 1] = 0) DO DEC(a.n) END
+END Trim;
+
+(* a := a * by + plus *)
+PROCEDURE Grow(VAR a: Big; by, plus: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO a.n - 1 DO plus := plus + a.d[i] * by; a.d[i] := plus MOD Limb; plus := plus DIV Limb END;
+  WHILE plus > 0 DO ASSERT(a.n < Limbs); a.d[a.n] := plus MOD Limb; plus := plus DIV Limb; INC(a.n) END
+END Grow;
+
+PROCEDURE Double(VAR a: Big; times: INTEGER);
+BEGIN WHILE times >= 20 DO Grow(a, 1048576, 0); DEC(times, 20) END; WHILE times > 0 DO Grow(a, 2, 0); DEC(times) END
+END Double;
+
+PROCEDURE Bits(a: Big): INTEGER;
+VAR n, top: INTEGER;
+BEGIN
+  n := 0; IF a.n > 0 THEN n := 24 * (a.n - 1); top := a.d[a.n - 1]; WHILE top > 0 DO INC(n); top := top DIV 2 END END
+RETURN n
+END Bits;
+
+(* Below 0, 0 or above 0, as a is below b, equal or above. *)
+PROCEDURE Compare(a, b: Big): INTEGER;
+VAR i, order: INTEGER;
+BEGIN
+  order := a.n - b.n; i := a.n - 1;
+  WHILE (order = 0) & (i >= 0) DO order := a.d[i] - b.d[i]; DEC(i) END
+RETURN order
+END Compare;
+
+PROCEDURE Subtract(VAR a: Big; b: Big);
+VAR i, x, borrow: INTEGER;
+BEGIN
+  borrow := 0;
+  FOR i := 0 TO a.n - 1 DO x := a.d[i] - borrow; IF i < b.n THEN x := x - b.d[i] END; a.d[i] := x MOD Limb; borrow := ORD(x < 0) END;
+  Trim(a)
+END Subtract;
+
+(* a DIV b, which is below 2^60, and a := a MOD b. *)
+PROCEDURE Divide(VAR a: Big; b: Big): INTEGER;
+VAR k, q: INTEGER; part: Big;
+BEGIN
+  q := 0;
+  FOR k := Bits(a) - Bits(b) TO 0 BY -1 DO
+    part := b; Double(part, k); q := 2 * q; IF Compare(a, part) >= 0 THEN Subtract(a, part); INC(q) END
+  END
+RETURN q
+END Divide;
+
+(* The bits of the double that is nearest to digits * 10^power, and of the even
+   one if two are as near. *)
+PROCEDURE Nearest*(digits: STRING; power: INTEGER; minus: BOOLEAN): INTEGER;
+VAR a, b, x, y: Big; i, q, m, bits: INTEGER;
+BEGIN
+  i := 0; WHILE (i < LEN(digits)) & (digits[i] = "0") DO INC(i) END;
+  power := power + LEN(digits) - i;                   (* The number is 0.ddd * 10^power. *)
+  IF (i = LEN(digits)) OR (power < -330) THEN bits := 0
+  ELSIF power > 310 THEN bits := 2047 * 10000000000000H
+  ELSE
+    power := power - (LEN(digits) - i);
+    WHILE i < LEN(digits) DO Grow(a, 10, ORD(digits[i]) - 48); INC(i) END;
+    b.n := 1; b.d[0] := 1;
+    WHILE power > 0 DO Grow(a, 10, 0); DEC(power) END; WHILE power < 0 DO Grow(b, 10, 0); INC(power) END;
+    q := Bits(a) - Bits(b) - 54;
+    REPEAT
+      INC(q); IF q < -1074 THEN q := -1074 END;
+      x := a; y := b; IF q < 0 THEN Double(x, -q) ELSE Double(y, q) END;
+      m := Divide(x, y)
+    UNTIL m < 20000000000000H;
+    Double(x, 1); i := Compare(x, y); IF (i > 0) OR (i = 0) & ODD(m) THEN INC(m) END;
+    bits := m; IF q > 971 THEN bits := 2047 * 10000000000000H ELSIF m >= 10000000000000H THEN bits := (q + 1074) * 10000000000000H + m END;
+    IF bits > 2047 * 10000000000000H THEN bits := 2047 * 10000000000000H END
+  END;
+  IF minus THEN bits := bits + (-9223372036854775807 - 1) END
+RETURN bits
+END Nearest;
+
+PROCEDURE Worth*(digit: CHAR): INTEGER;
+VAR c, n: INTEGER;
+BEGIN
+  c := ORD(digit); n := 99; IF (c >= 48) & (c <= 57) THEN n := c - 48 ELSIF (c >= 65) & (c <= 70) THEN n := c - 55 ELSIF (c >= 97) & (c <= 102) THEN n := c - 87 END
+RETURN n
+END Worth;
+
+(* The whole number in hexadecimal digits, of any size: "-1f", and "0" for -0. *)
+PROCEDURE Exact*(digits: STRING; base: INTEGER; minus: BOOLEAN): STRING;
+VAR a: Big; i: INTEGER; s, part: STRING;
+BEGIN
+  FOR i := 0 TO LEN(digits) - 1 DO Grow(a, base, Worth(digits[i])) END;
+  IF a.n = 0 THEN s := "0"
+  ELSE
+    FOR i := a.n - 1 TO 0 BY -1 DO part := Text.FromIntBase(a.d[i], 16); IF i < a.n - 1 THEN WHILE LEN(part) < 6 DO part := "0" + part END END; s := s + part END;
+    IF minus THEN s := "-" + s END
+  END
+RETURN s
+END Exact;
+
+(* It in decimal digits, or "big" if 64 bits do not hold it. *)
+PROCEDURE Whole*(digits: STRING; base: INTEGER; minus: BOOLEAN): STRING;
+VAR hex, s: STRING; i, n: INTEGER;
+BEGIN
+  hex := Exact(digits, base, FALSE); s := "big";
+  IF (LEN(hex) < 16) OR (LEN(hex) = 16) & (Worth(hex[0]) < 8) THEN
+    n := 0; FOR i := 0 TO LEN(hex) - 1 DO n := 16 * n + Worth(hex[i]) END;
+    IF minus THEN n := -n END; s := Text.FromInt(n)
+  ELSIF minus & (hex = "8000000000000000") THEN s := "-9223372036854775808" END
+RETURN s
+END Whole;
+END Numbers.

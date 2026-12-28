@@ -1,0 +1,273 @@
+MODULE Maker;
+(* Streams to compare two readers of YAML with, made from a seed: every style of
+   writing, few names so that definitions often meet, and a third of them damaged.
+   A value is written for a column, and with the rest of its line. *)
+IMPORT Random, Text;
+
+TYPE
+  Maker* = RECORD r: Random.State; nl: STRING; one: BOOLEAN END;      (* one: all has to stand on one line. *)
+
+PROCEDURE Start*(VAR m: Maker; seed: INTEGER);
+BEGIN Random.Seed(m.r, seed); m.nl := "\n"
+END Start;
+
+PROCEDURE Below*(VAR m: Maker; n: INTEGER): INTEGER;
+RETURN (Random.Next(m.r) DIV 1024) MOD n
+END Below;
+
+PROCEDURE Chance*(VAR m: Maker; percent: INTEGER): BOOLEAN;
+RETURN Below(m, 100) < percent
+END Chance;
+
+(* One of the texts between the marks. *)
+PROCEDURE Pick*(VAR m: Maker; list: STRING): STRING;
+VAR i, n: INTEGER; s: STRING;
+BEGIN
+  n := 1; FOR i := 0 TO LEN(list) - 1 DO INC(n, ORD(list[i] = "\u{a6}")) END;
+  n := Below(m, n);
+  FOR i := 0 TO LEN(list) - 1 DO IF list[i] = "\u{a6}" THEN DEC(n) ELSIF n = 0 THEN s := s + STR(list[i]) END END
+RETURN s
+END Pick;
+
+(* One digit of the list. *)
+PROCEDURE Number(VAR m: Maker; list: STRING): INTEGER;
+RETURN ORD(list[Below(m, LEN(list))]) - 48
+END Number;
+
+PROCEDURE Spaces(n: INTEGER): STRING;
+VAR s: STRING;
+BEGIN WHILE n > 0 DO s := s + " "; DEC(n) END
+RETURN s
+END Spaces;
+
+PROCEDURE Word(VAR m: Maker): STRING;
+RETURN Pick(m, "a¦b¦c¦key¦no¦yes¦on¦1¦012¦0x1F¦0o17¦-5¦+7¦1.5¦.5¦1.¦1e3¦-.inf¦.nan¦~¦null¦true¦False¦2026-12-26¦12:30¦1_000¦a:b¦a#b¦-x¦?x¦:x¦x-¦http://x/y?z¦\u{e9}¦\u{1f41f}¦99999999999999999999¦0xffffffffffffffffff¦<<¦=¦a,b¦x[1]¦it's¦q\"q¦%x¦@¦-¦--¦---x¦...x¦!¦a!")
+END Word;
+
+PROCEDURE Words(VAR m: Maker): STRING;
+VAR s: STRING; i, count: INTEGER;
+BEGIN s := Word(m); count := Number(m, "11123"); FOR i := 2 TO count DO s := s + " " + Word(m) END
+RETURN s
+END Words;
+
+PROCEDURE Blank(VAR m: Maker): STRING;
+RETURN Pick(m, "¦¦¦ ¦  ¦\t")
+END Blank;
+
+PROCEDURE Gap(VAR m: Maker): STRING;
+RETURN Pick(m, " ¦ ¦ ¦  ¦\t¦ \t")
+END Gap;
+
+PROCEDURE Comment(VAR m: Maker): STRING;
+RETURN Pick(m, "¦¦¦¦ # c¦\t#c: d¦  #")
+END Comment;
+
+PROCEDURE End(VAR m: Maker): STRING;
+RETURN Comment(m) + m.nl
+END End;
+
+(* Lines that mean nothing. *)
+PROCEDURE Lines(VAR m: Maker): STRING;
+VAR s: STRING;
+BEGIN IF Chance(m, 15) THEN s := Pick(m, "¦ ¦    ¦\t¦# c¦   # c: - ¦#") + m.nl END
+RETURN s
+END Lines;
+
+(* A line end inside a text in quotes or brackets, with at least n blanks after it. *)
+PROCEDURE Fold(VAR m: Maker; n: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  s := Blank(m) + m.nl;
+  CASE Below(m, 7) OF 0, 1, 2: | 3: s := s + m.nl | 4: s := s + "  " + m.nl | 5: s := s + Spaces(n) + m.nl | 6: s := s + "\t" + m.nl END
+RETURN s + Spaces(n + Number(m, "00012")) + Pick(m, "¦¦¦\t")
+END Fold;
+
+PROCEDURE Quoted(VAR m: Maker; n: INTEGER; line: BOOLEAN): STRING;
+VAR q, s, part: STRING; i, count: INTEGER;
+BEGIN
+  q := Pick(m, "\"¦'");
+  count := Number(m, "01235"); FOR i := 1 TO count DO
+    part := Pick(m, "a¦b c¦ ¦  ¦\t¦#¦ # x¦: ¦- ¦,¦]¦{¦\u{e9}¦\u{7f}¦\u{2028}¦\u{feff}¦\u{85}¦---¦1");
+    IF (q = "\"") & Chance(m, 35) THEN
+      part := Pick(m, "\\n¦\\t¦\\\t¦\\ ¦\\\"¦\\\\¦\\/¦\\0¦\\a¦\\b¦\\e¦\\f¦\\r¦\\v¦\\N¦\\_¦\\L¦\\P¦\\x41¦\\u263A¦\\U0001F41F¦'¦\\uD83D\\uDE00¦\\ud83d¦\\q");
+      IF ~line & Chance(m, 30) THEN part := "\\" + m.nl; IF Chance(m, 50) THEN part := part + m.nl END; part := part + Spaces(n) + Pick(m, "¦  ") END
+    ELSIF (q = "'") & Chance(m, 30) THEN part := Pick(m, "''¦\"¦\\¦\\n")
+    ELSIF ~line & Chance(m, 40) THEN part := Fold(m, n) END;
+    s := s + part
+  END
+RETURN q + s + q
+END Quoted;
+
+PROCEDURE Props(VAR m: Maker): STRING;
+VAR tag, anchor, s: STRING;
+BEGIN
+  IF Chance(m, 16) THEN
+    tag := Pick(m, "!!str¦!!str¦!!int¦!!float¦!!null¦!!bool¦!¦!¦!!map¦!!seq¦!<tag:yaml.org,2002:str>¦!!st%72¦!e!str¦!x¦!!set");
+    anchor := "&" + Pick(m, "a¦a¦b¦b¦c¦x-1¦\u{e9}¦a:");
+    CASE Below(m, 7) OF 0: s := tag | 1, 2, 3, 4: s := anchor | 5: s := tag + " " + anchor | 6: s := anchor + Gap(m) + tag END; s := s + " "
+  END
+RETURN s
+END Props;
+
+PROCEDURE Alias(VAR m: Maker): STRING;
+RETURN "*" + Pick(m, "a¦a¦b¦b¦c¦x-1")
+END Alias;
+
+PROCEDURE FlowGap(VAR m: Maker; n: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  IF m.one OR Chance(m, 75) THEN s := Pick(m, "¦¦ ¦  ")
+  ELSE s := Comment(m) + m.nl; IF Chance(m, 33) THEN s := s + m.nl END; s := s + Spaces(n) + Pick(m, "¦ ¦  ") END
+RETURN s
+END FlowGap;
+
+(* A value inside brackets. *)
+PROCEDURE Flow(VAR m: Maker; n, depth: INTEGER): STRING;
+VAR kind, i, count: INTEGER; s: STRING;
+
+  PROCEDURE Pair(): STRING;
+  VAR s: STRING;
+  BEGIN
+    s := Pick(m, "¦¦¦? ");
+    CASE Below(m, 6) OF 0: | 1, 2: s := s + Flow(m, n, 9) | 3, 4: s := s + Word(m) | 5: s := s + "\"" + Word(m) + "\"" END;
+    CASE Below(m, 7) OF 0, 1, 2: s := s + ": " | 3: s := s + " : " | 4: s := s + ":" | 5: s := s + ":" + m.nl + Spaces(n) | 6: END;
+    IF Chance(m, 67) THEN s := s + Flow(m, n, depth + 1) END
+  RETURN s
+  END Pair;
+
+BEGIN
+  kind := Below(m, 100); s := Props(m);
+  IF kind < 8 THEN s := Alias(m) + " "
+  ELSIF (kind < 55) OR (depth > 2) THEN
+    IF Chance(m, 65) THEN s := s + Words(m) ELSE s := s + Quoted(m, n, m.one) END;
+    IF ~m.one & Chance(m, 6) THEN s := s + Fold(m, n) + Word(m) END
+  ELSE
+    IF kind < 75 THEN s := s + "[" ELSE s := s + "{" END;
+    s := s + FlowGap(m, n); count := Below(m, 4);
+    FOR i := 1 TO count DO
+      IF i > 1 THEN s := s + "," + FlowGap(m, n) END;
+      IF (kind >= 75) OR Chance(m, 25) THEN s := s + Pair() ELSE s := s + Flow(m, n, depth + 1) END; s := s + FlowGap(m, n)
+    END;
+    s := s + Pick(m, "¦¦¦,") + FlowGap(m, n); IF kind < 75 THEN s := s + "]" ELSE s := s + "}" END
+  END
+RETURN s
+END Flow;
+
+(* Its header, and lines, for a parent in column n. *)
+PROCEDURE BlockText(VAR m: Maker; n: INTEGER): STRING;
+VAR k, base, i, count: INTEGER; s, digit, chomp: STRING;
+BEGIN
+  base := n; IF n < 0 THEN base := 0 END; k := 0; IF (n >= 0) OR Chance(m, 60) THEN k := base + Number(m, "1224") END;
+  IF Chance(m, 25) & (k > base) THEN digit := Text.FromInt(k - base) END; chomp := Pick(m, "¦¦-¦+");
+  s := Pick(m, "|¦>"); IF Chance(m, 50) THEN s := s + digit + chomp ELSE s := s + chomp + digit END; s := s + End(m);
+  count := Number(m, "012346"); FOR i := 1 TO count DO
+    CASE Below(m, 11) OF
+      0, 1, 2, 3, 4: s := s + Spaces(k) + Pick(m, "text¦a b¦# no¦a: b¦- x¦'¦\u{e9} ")
+    | 5: s := s + Spaces(k) + " more" | 6: s := s + Spaces(k) + "\tmore" | 7, 8: | 9: s := s + Spaces(k) | 10: s := s + Spaces(Below(m, k + 3))
+    END;
+    s := s + m.nl
+  END
+RETURN s
+END BlockText;
+
+PROCEDURE Collection(VAR m: Maker; k, depth: INTEGER; list: BOOLEAN): STRING;
+VAR s, value, all: STRING; i, spaces, kind, count: INTEGER;
+
+  (* What follows an indicator in column n. *)
+  PROCEDURE Value(n: INTEGER; compact, outside: BOOLEAN): STRING;
+  VAR kind, column: INTEGER; props, lead, s: STRING;
+  BEGIN
+    kind := Below(m, 100); m.one := FALSE; props := Props(m);
+    IF kind < 12 THEN s := Pick(m, "¦¦ "); IF s # "" THEN s := s + props END; s := s + End(m)
+    ELSIF kind < 16 THEN s := Gap(m) + Alias(m) + End(m)
+    ELSE
+      IF Chance(m, 85) THEN lead := Gap(m) ELSE lead := End(m) + Spaces(n + 1 + Below(m, 3)) + Pick(m, "¦¦\t") END;
+      IF (kind < 42) OR (depth > 3) THEN
+        IF Chance(m, 60) THEN s := Words(m) ELSE s := Quoted(m, n + 1, FALSE) END;
+        IF Chance(m, 8) THEN s := s + Fold(m, n + 1) + Words(m) END; s := lead + props + s + End(m)
+      ELSIF kind < 55 THEN s := lead + props + BlockText(m, n)
+      ELSIF kind < 68 THEN s := lead + props + Flow(m, n + 1, 0) + End(m)
+      ELSIF compact & Chance(m, 60) THEN spaces := Number(m, "11123"); s := Spaces(spaces) + Collection(m, n + 1 + spaces, depth + 1, Chance(m, 33))
+      ELSE
+        column := n + Number(m, "12224"); s := ""; IF Chance(m, 50) THEN s := " " + props END; s := s + End(m) + Lines(m);
+        IF outside & Chance(m, 35) THEN s := s + Spaces(n) + Collection(m, n, depth + 1, TRUE) ELSE s := s + Spaces(column) + Collection(m, column, depth + 1, Chance(m, 33)) END
+      END
+    END
+  RETURN s
+  END Value;
+
+BEGIN
+  IF list THEN count := Number(m, "1123"); FOR i := 1 TO count DO IF i > 1 THEN all := all + Spaces(k) END; all := all + "-" + Value(k, TRUE, FALSE) + Lines(m) END
+  ELSE
+    count := Number(m, "11234"); FOR i := 1 TO count DO
+      IF i > 1 THEN all := all + Spaces(k) END;
+      IF Chance(m, 10) THEN
+        all := all + "?" + Value(k, TRUE, TRUE); IF Chance(m, 80) THEN all := all + Spaces(k) + ":" + Value(k, TRUE, TRUE) END
+      ELSE
+        m.one := TRUE; kind := Below(m, 400); s := Props(m);
+        IF kind < 60 THEN CASE kind MOD 4 OF 0: | 1: s := s + Quoted(m, 0, TRUE) | 2: s := s + Alias(m) + " " | 3: s := s + Flow(m, 0, 9) END
+        ELSIF kind < 332 THEN s := s + Pick(m, "a¦b¦c¦d¦e¦f¦g¦h") ELSIF kind < 366 THEN s := s + Words(m) ELSE s := s + "\"k" + Text.FromInt(i) + "\"" END;
+        value := Pick(m, "¦¦¦ ") + ":"; all := all + s + value; value := Value(k, FALSE, TRUE); all := all + value + Lines(m)
+      END
+    END
+  END
+RETURN all
+END Collection;
+
+PROCEDURE Document(VAR m: Maker): STRING;
+VAR kind: INTEGER; s: STRING;
+BEGIN
+  m.one := FALSE; kind := Below(m, 100);
+  IF kind < 67 THEN s := Pick(m, "¦¦¦¦  "); s := s + Collection(m, 0, 0, Chance(m, 33)) ELSIF kind < 70 THEN
+  ELSIF kind < 80 THEN s := BlockText(m, -1) ELSIF kind < 90 THEN s := Flow(m, 0, 0) + End(m) ELSE s := Words(m) + End(m) END
+RETURN s
+END Document;
+
+PROCEDURE Stream(VAR m: Maker): STRING;
+VAR s: STRING; i, end, count: INTEGER;
+BEGIN
+  m.nl := Pick(m, "\n¦\n¦\n¦\n¦\r\n¦\r"); s := Pick(m, "¦¦¦¦\u{feff}") + Lines(m);
+  count := Number(m, "1111123"); FOR i := 1 TO count DO
+    IF Chance(m, 10) THEN
+      s := s + Pick(m, "%YAML 1.2¦%YAML 1.1¦%YAML 2.0¦%TAG ! tag:yaml.org,2002:¦%TAG !e! tag:yaml.org,2002:¦%FOO bar baz¦%TAG !! !x") + End(m) + "---" + End(m)
+    ELSIF (i > 1) OR Chance(m, 15) THEN s := s + "---"; IF Chance(m, 33) THEN s := s + " " ELSE s := s + End(m) END END;
+    s := s + Document(m);
+    IF Chance(m, 10) THEN s := s + "..." + End(m) END
+  END;
+  end := LEN(s) - LEN(m.nl); IF (end >= 0) & Text.EndsWith(s, m.nl) & Chance(m, 10) THEN ASSERT(Text.Substr(s, 0, end, s)) END
+RETURN s
+END Stream;
+
+(* Characters taken out, written twice, put in or changed, or a line moved. *)
+PROCEDURE Damaged(VAR m: Maker; s: STRING): STRING;
+VAR i, k, from, end, line, what: INTEGER; out, extra: STRING;
+BEGIN
+  from := Below(m, LEN(s) + 1); end := from + 1 + Below(m, 4); IF end > LEN(s) THEN end := LEN(s) END; what := Below(m, 5);
+  IF what = 1 THEN FOR i := from TO end - 1 DO extra := extra + STR(s[i]) END
+  ELSIF what = 2 THEN extra := Pick(m, " ¦  ¦\n¦\n¦\t¦:¦: ¦-¦- ¦?¦? ¦#¦ #¦\"¦'¦[¦]¦{¦}¦,¦&a ¦*a¦!¦!!str ¦|¦>¦|\n¦%¦@¦`¦---\n¦\n---\n¦\n...\n¦\r¦\0¦\u{7f}¦\u{85}¦\u{feff}¦\u{fffe}¦\u{2028}¦\\")
+  ELSIF what = 3 THEN extra := STR(CHR(32 + Below(m, 95)))
+  ELSIF what = 4 THEN
+    line := from; WHILE (line > 0) & (s[line - 1] # "\n") DO DEC(line) END; from := line; k := Below(m, 5);
+    IF k = 0 THEN extra := "  " ELSIF k = 1 THEN extra := "\t" ELSIF k = 2 THEN extra := " " END;
+    end := from; IF k = 3 THEN WHILE (end < LEN(s)) & (s[end] = " ") DO INC(end) END ELSIF (k = 4) & (end < LEN(s)) THEN INC(end) END
+  END;
+  FOR i := 0 TO LEN(s) DO
+    IF i = from THEN out := out + extra END;
+    IF (i < LEN(s)) & ((what = 1) OR (what = 2) OR (i < from) OR (i >= end)) THEN out := out + STR(s[i]) END
+  END
+RETURN out
+END Damaged;
+
+(* The next one, below 400 characters, and without a byte order mark except at
+   the start or right after a double quote. *)
+PROCEDURE Next*(VAR m: Maker): STRING;
+VAR s: STRING; i: INTEGER; fits: BOOLEAN;
+BEGIN
+  REPEAT
+    s := Stream(m); IF Chance(m, 33) THEN s := Damaged(m, s); IF Chance(m, 25) THEN s := Damaged(m, s) END END;
+    fits := LEN(s) < 400;
+    IF fits THEN FOR i := 1 TO LEN(s) - 1 DO IF (s[i] = "\u{feff}") & (s[i - 1] # "\"") THEN fits := FALSE END END END
+  UNTIL fits
+RETURN s
+END Next;
+END Maker.

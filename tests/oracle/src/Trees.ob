@@ -1,0 +1,77 @@
+MODULE Trees;
+(* The trees of Psych.ob without tags and with what each alias names in its place:
+   every text in quotes, lists in [ ] and maps in { }. *)
+IMPORT Text, Reference;
+
+CONST Most = 20000;
+
+VAR
+  json: ARRAY Most OF CHAR; at: INTEGER;
+  anchors, meant: ARRAY 100 OF STRING; count: INTEGER;
+
+PROCEDURE Pass(text: STRING);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(text) - 1 DO ASSERT(json[at] = text[i]); INC(at) END
+END Pass;
+
+PROCEDURE Word(): STRING;
+VAR s: STRING; code, bad: INTEGER; c: CHAR;
+BEGIN
+  Pass("\"");
+  WHILE json[at] # "\"" DO
+    c := json[at]; INC(at);
+    IF c = "\\" THEN
+      c := json[at]; INC(at);
+      IF c = "u" THEN
+        ASSERT(Text.ParseIntBase(STR(json[at]) + STR(json[at + 1]) + STR(json[at + 2]) + STR(json[at + 3]), 16, code, bad) = 0); c := CHR(code); INC(at, 4)
+      END
+    END;
+    s := s + STR(c)
+  END;
+  INC(at)
+RETURN s
+END Word;
+
+(* After the content: whether there is a tag, and the anchor. *)
+PROCEDURE Rest(slot: INTEGER; shape: STRING);
+BEGIN
+  IF json[at + 1] = "t" THEN Pass(",true,") ELSE Pass(",false,") END;
+  IF json[at] = "n" THEN Pass("null") ELSE anchors[slot] := Word(); meant[slot] := shape END;
+  Pass("]")
+END Rest;
+
+PROCEDURE Node(): STRING;
+VAR kind, s: STRING; slot, i: INTEGER;
+BEGIN
+  Pass("["); kind := Word(); Pass(","); slot := count;
+  IF kind = "alias" THEN
+    s := Word(); i := count - 1; WHILE anchors[i] # s DO DEC(i) END; s := meant[i]; Pass("]")
+  ELSE
+    INC(count); anchors[slot] := ""; meant[slot] := "";
+    IF kind = "scalar" THEN s := Reference.JSON(Word()); IF json[at + 1] = "t" THEN Pass(",true") ELSE Pass(",false") END
+    ELSIF kind = "seq" THEN
+      Pass("["); WHILE json[at] # "]" DO IF json[at] = "," THEN Pass(","); s := s + "," END; s := s + Node() END; Pass("]"); s := "[" + s + "]"
+    ELSE
+      Pass("[");
+      WHILE json[at] # "]" DO
+        IF json[at] = "," THEN Pass(","); s := s + "," END;
+        Pass("[\"pair\","); s := s + Node(); Pass(","); s := s + ("=" + Node()); Pass("]")
+      END;
+      Pass("]"); s := "{" + s + "}"
+    END;
+    Rest(slot, s)
+  END
+RETURN s
+END Node;
+
+(* The documents, with U+001E between them. *)
+PROCEDURE Shape*(trees: STRING): STRING;
+VAR i, size: INTEGER; s: STRING;
+BEGIN
+  size := LEN(trees); ASSERT(size < Most); FOR i := 0 TO size - 1 DO json[i] := trees[i] END; json[size] := "\0"; at := 0;
+  Pass("[");
+  WHILE json[at] # "]" DO IF json[at] = "," THEN Pass(","); s := s + "\u{1e}" END; count := 0; s := s + Node() END;
+  Pass("]"); ASSERT(at = size)
+RETURN s
+END Shape;
+END Trees.

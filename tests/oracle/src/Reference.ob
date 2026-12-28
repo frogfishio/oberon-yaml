@@ -1,0 +1,370 @@
+MODULE Reference;
+(* A second reader of YAML 1.2.2, to compare @oberon/yaml with. Productions has
+   chapters 5 to 9. This module does what chapters 3 and 10 say: aliases, tags,
+   the core schema and equal keys. It shares no code with the library.
+   tests/oracle checks it against stored answers. *)
+IMPORT SYSTEM, Text, P := Productions, Numbers;
+
+CONST
+  Core = "tag:yaml.org,2002:";
+  Names = 64; Keys = 2000;
+  (* What a value is, for the comparison of keys. *)
+  Str = 0; Int = 1; Float = 2; Bool = 3; Null = 4; Other = 5;
+
+TYPE
+  Value = RECORD kind: INTEGER; shown, text, equal: STRING END;      (* Texts of equal values of one kind are the same. *)
+  Name = RECORD name: STRING; open: BOOLEAN; value: Value END;
+  Handle = RECORD name, prefix: STRING END;
+
+VAR
+  names: ARRAY Names OF Name; nameCount: INTEGER;
+  handles: ARRAY 8 OF Handle; handleCount: INTEGER;
+  keys: ARRAY Keys OF Value; keyCount: INTEGER;       (* Of all maps that are open. *)
+  syntax, duplicate, unsupported: BOOLEAN;
+
+PROCEDURE Slice(from, end: INTEGER): STRING;
+VAR s: STRING;
+BEGIN WHILE from < end DO s := s + STR(CHR(P.text[from])); INC(from) END
+RETURN s
+END Slice;
+
+PROCEDURE Quote*(s: STRING): STRING;
+VAR out, digits: STRING; i, c: INTEGER; bare: BOOLEAN;
+BEGIN
+  bare := LEN(s) > 0; FOR i := 0 TO LEN(s) - 1 DO bare := bare & (P.IsWord(ORD(s[i])) OR (s[i] = "_")) END;
+  IF bare THEN out := s
+  ELSE
+    FOR i := 0 TO LEN(s) - 1 DO
+      c := ORD(s[i]);
+      IF (c = 34) OR (c = 92) THEN out := out + ("\\" + STR(s[i]))
+      ELSIF (c < 32) OR (c >= 127) & (c < 160) OR (c = 61CH) OR (c = 200EH) OR (c = 200FH) OR (c >= 2028H) & (c <= 202EH) OR (c >= 2066H) & (c <= 2069H)
+         OR (c = 0FEFFH) OR (c = 0FFFEH) OR (c = 0FFFFH) THEN
+        digits := Text.FromIntBase(c, 16); WHILE LEN(digits) < 4 DO digits := "0" + digits END; out := out + ("\\u" + digits)
+      ELSE out := out + STR(s[i]) END
+    END;
+    out := "\"" + out + "\""
+  END
+RETURN out
+END Quote;
+
+PROCEDURE JSON*(s: STRING): STRING;
+VAR out: STRING; i, c: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(s) - 1 DO
+    c := ORD(s[i]);
+    IF (c = 34) OR (c = 92) THEN out := out + ("\\" + STR(s[i]))
+    ELSIF c < 32 THEN IF c < 16 THEN out := out + ("\\u000" + Text.FromIntBase(c, 16)) ELSE out := out + ("\\u00" + Text.FromIntBase(c, 16)) END
+    ELSE out := out + STR(s[i]) END
+  END
+RETURN "\"" + out + "\""
+END JSON;
+
+(* ---- 10.3.2, the core schema ---- *)
+
+(* The end of the characters of the set from there on. *)
+PROCEDURE Past(s: STRING; at: INTEGER; set: STRING): INTEGER;
+BEGIN WHILE (at < LEN(s)) & Text.Contains(set, STR(s[at])) DO INC(at) END
+RETURN at
+END Past;
+
+PROCEDURE Bits(bits: INTEGER): STRING;
+RETURN "f" + Text.LowerASCII(Text.FromUIntBase(SYSTEM.VAL(UINT64, bits), 16))
+END Bits;
+
+PROCEDURE SetFloat(VAR v: Value; digits: STRING; power: INTEGER; minus: BOOLEAN);
+BEGIN
+  v.kind := Float; v.shown := Bits(Numbers.Nearest(digits, power, minus)); v.equal := v.shown; IF v.shown = "f8000000000000000" THEN v.equal := "f0" END
+END SetFloat;
+
+PROCEDURE Part(s: STRING; from, end: INTEGER): STRING;
+VAR part: STRING;
+BEGIN ASSERT(Text.Substr(s, from, end - from, part))
+RETURN part
+END Part;
+
+PROCEDURE Resolve(s: STRING; VAR v: Value);
+CONST Decimal = "0123456789";
+VAR sign, whole, end, power, n, i: INTEGER; minus, number: BOOLEAN; digits: STRING;
+BEGIN
+  v.text := s; v.kind := Str; v.equal := s; sign := Past(s, 0, "+-"); minus := Text.StartsWith(s, "-");
+  IF (s = "") OR (s = "~") OR (s = "null") OR (s = "Null") OR (s = "NULL") THEN v.kind := Null; v.shown := "null"; v.equal := ""
+  ELSIF (s = "true") OR (s = "True") OR (s = "TRUE") THEN v.kind := Bool; v.shown := "true"; v.equal := "true"
+  ELSIF (s = "false") OR (s = "False") OR (s = "FALSE") THEN v.kind := Bool; v.shown := "false"; v.equal := "false"
+  ELSIF (s = ".nan") OR (s = ".NaN") OR (s = ".NAN") THEN v.kind := Float; v.shown := "nan"; v.equal := "nan"
+  ELSIF Text.StartsWith(s, "0o") & (LEN(s) > 2) & (Past(s, 2, "01234567") = LEN(s)) THEN
+    v.kind := Int; v.shown := Numbers.Whole(Part(s, 2, LEN(s)), 8, FALSE); v.equal := Numbers.Exact(Part(s, 2, LEN(s)), 8, FALSE)
+  ELSIF Text.StartsWith(s, "0x") & (LEN(s) > 2) & (Past(s, 2, "0123456789abcdefABCDEF") = LEN(s)) THEN
+    v.kind := Int; v.shown := Numbers.Whole(Part(s, 2, LEN(s)), 16, FALSE); v.equal := Numbers.Exact(Part(s, 2, LEN(s)), 16, FALSE)
+  ELSIF sign <= 1 THEN
+    digits := Part(s, sign, LEN(s));
+    IF (digits = ".inf") OR (digits = ".Inf") OR (digits = ".INF") THEN SetFloat(v, "1", 999, minus)
+    ELSE
+      whole := Past(s, sign, Decimal); end := whole; digits := Part(s, sign, whole); number := whole > sign; power := 0;
+      IF number & (end = LEN(s)) THEN v.kind := Int; v.shown := Numbers.Whole(digits, 10, minus); v.equal := Numbers.Exact(digits, 10, minus)
+      ELSE
+        IF (end < LEN(s)) & (s[end] = ".") THEN
+          end := Past(s, whole + 1, Decimal); digits := digits + Part(s, whole + 1, end); power := whole + 1 - end; number := number OR (end > whole + 1)
+        END;
+        IF number & (end < LEN(s)) & ((s[end] = "e") OR (s[end] = "E")) THEN
+          i := end + 1; IF (i < LEN(s)) & ((s[i] = "+") OR (s[i] = "-")) THEN INC(i) END;
+          number := (i < LEN(s)) & (Past(s, i, Decimal) = LEN(s)); n := 0;
+          IF number THEN WHILE i < LEN(s) DO IF n < 1000000 THEN n := 10 * n + ORD(s[i]) - 48 END; INC(i) END; IF s[end + 1] = "-" THEN n := -n END END;
+          power := power + n; end := LEN(s)
+        END;
+        IF number & (end = LEN(s)) THEN SetFloat(v, digits, power, minus) END
+      END
+    END
+  END
+END Resolve;
+
+(* ---- Tags ---- *)
+
+PROCEDURE IsUri(s: STRING; from: INTEGER): BOOLEAN;
+VAR is: BOOLEAN;
+BEGIN
+  is := TRUE;
+  WHILE is & (from < LEN(s)) DO
+    IF s[from] = "%" THEN is := (from + 2 < LEN(s)) & P.IsHex(ORD(s[from + 1])) & P.IsHex(ORD(s[from + 2])); INC(from, 3)
+    ELSE is := P.IsWord(ORD(s[from])) OR Text.Contains("#;/?:@&=+$,_.!~*'()[]", STR(s[from])); INC(from) END
+  END
+RETURN is
+END IsUri;
+
+(* The words of a directive are the characters from pos. *)
+PROCEDURE Directive(pos, end: INTEGER; VAR versions: INTEGER);
+VAR words: ARRAY 4 OF STRING; count, from, i, dot, major: INTEGER; valid: BOOLEAN; s: STRING;
+BEGIN
+  count := 0;
+  WHILE pos < end DO
+    from := pos; WHILE (pos < end) & (P.text[pos] # 32) & (P.text[pos] # 9) DO INC(pos) END;
+    IF count < 4 THEN words[count] := Slice(from, pos) END; INC(count); WHILE (pos < end) & ((P.text[pos] = 32) OR (P.text[pos] = 9)) DO INC(pos) END
+  END;
+  IF words[0] = "YAML" THEN
+    INC(versions); s := ""; IF count > 1 THEN s := words[1] END; dot := Past(s, 0, "0123456789");
+    valid := (dot > 0) & (dot + 1 < LEN(s)) & (s[dot] = ".") & (Past(s, dot + 1, "0123456789") = LEN(s));
+    IF (count # 2) OR ~valid OR (versions > 1) THEN syntax := TRUE END;
+    IF valid THEN major := 0; FOR i := 0 TO dot - 1 DO IF major < 100 THEN major := 10 * major + ORD(s[i]) - 48 END END; IF major # 1 THEN unsupported := TRUE END END
+  ELSIF words[0] = "TAG" THEN
+    valid := count = 3;
+    IF valid THEN
+      s := words[1]; valid := s[0] = "!";
+      FOR i := 1 TO LEN(s) - 2 DO valid := valid & P.IsWord(ORD(s[i])) END; valid := valid & ((LEN(s) = 1) OR (s[LEN(s) - 1] = "!"));
+      FOR i := 0 TO handleCount - 1 DO valid := valid & (handles[i].name # s) END;
+      s := words[2]; valid := valid & IsUri(s, 0) & ((s[0] = "!") OR ~Text.Contains("!,[]{}", STR(s[0])))
+    END;
+    IF valid THEN handles[handleCount].name := words[1]; handles[handleCount].prefix := s; INC(handleCount) ELSE syntax := TRUE END
+  END
+END Directive;
+
+(* What a tag stands for: "" for none, "!", or a name of the core schema. *)
+PROCEDURE Meaning(tree: INTEGER): STRING;
+VAR s, handle, uri, name, plain: STRING; i, found: INTEGER;
+BEGIN
+  s := Slice(P.trees[tree].a, P.trees[tree].b); name := "";
+  IF s = "!" THEN name := "!"
+  ELSIF s = "!<!>" THEN syntax := TRUE
+  ELSE
+    uri := "";
+    IF Text.StartsWith(s, "!<") THEN uri := Part(s, 2, LEN(s) - 1)
+    ELSE
+      i := 1; WHILE (i < LEN(s)) & P.IsWord(ORD(s[i])) DO INC(i) END; IF (i < LEN(s)) & (s[i] = "!") THEN INC(i) ELSE i := 1 END;
+      handle := Part(s, 0, i); found := -1; FOR i := 0 TO handleCount - 1 DO IF handles[i].name = handle THEN found := i END END;
+      IF found >= 0 THEN uri := handles[found].prefix ELSIF handle = "!" THEN uri := "!" ELSIF handle = "!!" THEN uri := Core ELSE syntax := TRUE END;
+      IF uri # "" THEN uri := uri + Part(s, LEN(handle), LEN(s)) END
+    END;
+    IF uri # "" THEN
+      i := 0;
+      WHILE i < LEN(uri) DO
+        IF uri[i] = "%" THEN plain := plain + STR(CHR(16 * Numbers.Worth(uri[i + 1]) + Numbers.Worth(uri[i + 2]))); INC(i, 3) ELSE plain := plain + STR(uri[i]); INC(i) END
+      END;
+      IF Text.StartsWith(plain, Core) THEN name := Part(plain, LEN(Core), LEN(plain)) END;
+      IF (name # "str") & (name # "int") & (name # "float") & (name # "bool") & (name # "null") & (name # "map") & (name # "seq") THEN unsupported := TRUE; name := "" END
+    END
+  END
+RETURN name
+END Meaning;
+
+(* ---- Values ---- *)
+
+(* The characters of a text. double: with its escapes [62], single: with '' for '. *)
+PROCEDURE Content(tree, kind: INTEGER): STRING;
+VAR s: STRING; at, end, c, k, n: INTEGER;
+BEGIN
+  CASE P.trees[tree].kind OF
+    P.None:
+  | P.Join: s := Content(P.trees[tree].a, kind) + Content(P.trees[tree].b, kind)
+  | P.Feed: s := "\n"
+  | P.Blank: s := " "
+  | P.Piece:
+      at := P.trees[tree].a; end := P.trees[tree].b;
+      WHILE at < end DO
+        c := P.text[at]; INC(at);
+        IF (kind = P.Single) & (c = 39) THEN INC(at)
+        ELSIF (kind = P.Double) & (c = 92) THEN
+          c := P.text[at]; INC(at); n := 0;
+          CASE CHR(c) OF
+            "0": c := 0 | "a": c := 7 | "b": c := 8 | "t", "\t": c := 9 | "n": c := 10 | "v": c := 11 | "f": c := 12 | "r": c := 13 | "e": c := 27
+          | " ", "\"", "/", "\\": | "N": c := 85H | "_": c := 0A0H | "L": c := 2028H | "P": c := 2029H
+          | "x": n := 2 | "u": n := 4 | "U": n := 8
+          END;
+          IF n > 0 THEN
+            c := P.Hex(at, n); INC(at, n);
+            IF (c >= 0D800H) & (c < 0DC00H) THEN k := P.Hex(at + 2, 4); INC(at, 6); c := 10000H + (c - 0D800H) * 1024 + k - 0DC00H END
+          END
+        END;
+        s := s + STR(CHR(c))
+      END
+  END
+RETURN s
+END Content;
+
+PROCEDURE SetText(VAR v: Value; text: STRING);
+BEGIN v.kind := Str; v.text := text; v.equal := text; v.shown := "s" + Quote(text)
+END SetText;
+
+PROCEDURE Scalar(tree: INTEGER; tag: STRING; VAR v: Value);
+VAR text: STRING; kind, i: INTEGER;
+BEGIN
+  kind := P.trees[tree].kind; text := Content(P.trees[tree].a, kind);
+  Resolve(text, v);
+  IF (tag = "str") OR (tag = "!") OR (tag = "") & (kind # P.Plain) THEN SetText(v, text)
+  ELSIF (tag = "float") & (v.kind = Int) & (Past(text, Past(text, 0, "+-"), "0123456789") = LEN(text)) THEN
+    i := Past(text, 0, "+-"); SetFloat(v, Part(text, i, LEN(text)), 0, Text.StartsWith(text, "-"))
+  ELSIF (tag # "") & ~((tag = "int") & (v.kind = Int) OR (tag = "float") & (v.kind = Float) OR (tag = "bool") & (v.kind = Bool) OR (tag = "null") & (v.kind = Null)) THEN syntax := TRUE END;
+  IF v.kind = Str THEN SetText(v, text) ELSE v.shown := v.shown + "~" + Quote(text) END
+END Scalar;
+
+PROCEDURE HasTag(tree: INTEGER): BOOLEAN;
+RETURN (P.trees[tree].kind = P.Tag) OR (P.trees[tree].kind = P.Join) & (HasTag(P.trees[tree].a) OR HasTag(P.trees[tree].b))
+END HasTag;
+
+(* << as it stands is a merge key, also with an anchor. *)
+PROCEDURE IsMerge(tree: INTEGER; text: STRING): BOOLEAN;
+VAR is: BOOLEAN;
+BEGIN
+  is := text = "<<";
+  IF is & (P.trees[tree].kind = P.Node) THEN tree := P.trees[tree].a; is := ~HasTag(tree); WHILE P.trees[tree].kind = P.Join DO tree := P.trees[tree].b END END
+RETURN is & (P.trees[tree].kind = P.Plain)
+END IsMerge;
+
+PROCEDURE Show(tree: INTEGER; VAR v: Value);
+VAR mine, i, content, collection: INTEGER; tag, name, inside: STRING; keyFrom: INTEGER;
+
+  PROCEDURE Props(tree: INTEGER);
+  BEGIN
+    IF P.trees[tree].kind = P.Join THEN Props(P.trees[tree].a); Props(P.trees[tree].b)
+    ELSIF P.trees[tree].kind = P.Tag THEN tag := Meaning(tree)
+    ELSIF P.trees[tree].kind = P.Anchor THEN name := Slice(P.trees[P.trees[tree].a].a, P.trees[P.trees[tree].a].b)
+    ELSE content := tree END
+  END Props;
+
+  (* kind is Pair for the pairs of a map. *)
+  PROCEDURE Each(tree, kind: INTEGER);
+  VAR key, value: Value; pair, i, k: INTEGER; same: BOOLEAN;
+  BEGIN
+    IF P.trees[tree].kind = P.Join THEN Each(P.trees[tree].a, kind); Each(P.trees[tree].b, kind)
+    ELSIF tree # 0 THEN
+      IF LEN(inside) > 0 THEN inside := inside + "," END;
+      IF kind = P.Pair THEN
+        pair := P.trees[tree].a; ASSERT((P.trees[tree].kind = P.Pair) & (P.trees[pair].kind = P.Join)); k := P.trees[pair].a;
+        Show(k, key);
+        IF key.kind = Other THEN unsupported := TRUE
+        ELSE
+          IF IsMerge(k, key.text) THEN unsupported := TRUE END;
+          IF (key.kind = Int) & Text.StartsWith(key.shown, "big") & (LEN(key.text) > 1) & ((key.text[1] = "x") OR (key.text[1] = "o")) THEN unsupported := TRUE END;
+          same := FALSE;                                    (* The last kind under that text counts. *)
+          FOR i := keyFrom TO keyCount - 1 DO IF keys[i].text = key.text THEN same := TRUE; k := keys[i].kind END END;
+          IF same THEN IF k = key.kind THEN duplicate := TRUE ELSE unsupported := TRUE END
+          ELSE FOR i := keyFrom TO keyCount - 1 DO IF (keys[i].kind = key.kind) & (keys[i].equal = key.equal) THEN duplicate := TRUE END END END;
+          ASSERT(keyCount < Keys); keys[keyCount] := key; INC(keyCount); inside := inside + Quote(key.text)
+        END;
+        inside := inside + "="; Show(P.trees[P.trees[tree].a].b, value)
+      ELSE Show(tree, value) END;
+      inside := inside + value.shown
+    END
+  END Each;
+
+BEGIN
+  keyFrom := keyCount; v.kind := Other; v.shown := ""; v.text := ""; v.equal := ""; content := tree;
+  IF P.trees[tree].kind = P.Alias THEN
+    name := Slice(P.trees[P.trees[tree].a].a, P.trees[P.trees[tree].a].b); mine := -1;
+    FOR i := 0 TO nameCount - 1 DO IF names[i].name = name THEN mine := i END END;
+    IF mine < 0 THEN syntax := TRUE ELSIF names[mine].open THEN unsupported := TRUE ELSE v := names[mine].value END
+  ELSE
+    IF P.trees[tree].kind = P.Node THEN Props(P.trees[tree].a) END;
+    collection := P.trees[content].kind; mine := -1;
+    IF name # "" THEN ASSERT(nameCount < Names); mine := nameCount; names[mine].name := name; names[mine].open := TRUE; INC(nameCount) END;
+    IF collection = P.Map THEN
+      IF (tag # "") & (tag # "!") & (tag # "map") THEN syntax := TRUE END; Each(P.trees[content].a, P.Pair); v.shown := "{" + inside + "}"
+    ELSIF collection = P.Seq THEN
+      IF (tag # "") & (tag # "!") & (tag # "seq") THEN syntax := TRUE END; Each(P.trees[content].a, P.Seq); v.shown := "[" + inside + "]"
+    ELSE Scalar(content, tag, v) END;
+    IF mine >= 0 THEN names[mine].value := v; names[mine].open := FALSE END
+  END;
+  keyCount := keyFrom
+END Show;
+
+(* The tree itself as JSON, as Psych.ob has it: ["scalar",text,whether it
+   is plain,whether it has a tag,anchor], ["alias",name], ["seq",[item,...],tag,
+   anchor] or ["map",[["pair",key,value],...],tag,anchor]. *)
+PROCEDURE Drawn(tree: INTEGER; tagged: BOOLEAN; anchor: STRING): STRING;
+VAR s: STRING; kind, props: INTEGER;
+BEGIN
+  kind := P.trees[tree].kind;
+  IF kind = P.Join THEN s := Drawn(P.trees[tree].a, FALSE, "") + "," + Drawn(P.trees[tree].b, FALSE, "")
+  ELSIF kind = P.Pair THEN s := "[\"pair\"," + Drawn(P.trees[tree].a, FALSE, "") + "]"
+  ELSIF kind = P.Alias THEN s := "[\"alias\"," + JSON(Content(P.trees[tree].a, P.Plain)) + "]"
+  ELSIF kind = P.Node THEN
+    props := P.trees[tree].a; tagged := HasTag(props);
+    WHILE P.trees[props].kind = P.Join DO
+      tree := P.trees[props].a; props := P.trees[props].b;
+      IF P.trees[tree].kind = P.Join THEN IF P.trees[P.trees[tree].a].kind = P.Anchor THEN tree := P.trees[tree].a ELSE tree := P.trees[tree].b END END;
+      IF P.trees[tree].kind = P.Anchor THEN anchor := Content(P.trees[tree].a, P.Plain) END
+    END;
+    s := Drawn(props, tagged, anchor)
+  ELSIF kind # P.None THEN
+    IF (kind = P.Seq) OR (kind = P.Map) THEN IF kind = P.Seq THEN s := "[\"seq\",[" ELSE s := "[\"map\",[" END; s := s + Drawn(P.trees[tree].a, FALSE, "") + "]"
+    ELSE s := "[\"scalar\"," + JSON(Content(P.trees[tree].a, kind)) + "," + Text.FromBool(kind = P.Plain) END;
+    s := s + "," + Text.FromBool(tagged); IF anchor = "" THEN s := s + ",null]" ELSE s := s + "," + JSON(anchor) + "]" END
+  END
+RETURN s
+END Drawn;
+
+(* The trees of the documents of a stream, or null if it is refused. *)
+PROCEDURE Trees*(stream: STRING; strictly: BOOLEAN): STRING;
+VAR count, d: INTEGER; s: STRING;
+BEGIN
+  P.Load(stream); count := P.Read(strictly); s := "null";
+  IF count >= 0 THEN s := "["; FOR d := 0 TO count - 1 DO IF d > 0 THEN s := s + "," END; s := s + Drawn(P.roots[d], FALSE, "") END; s := s + "]" END
+RETURN s
+END Trees;
+
+(* The documents of the stream, with U+001E between them: every key, kind and value
+   in order, and the source of what is no text, like {a=1~1,b=[sx,null~""]}. A
+   float is shown by its bits. If it is refused, "!" and the statuses that fit, and
+   "?" if the stream is too much for this reader. "" is a stream without documents. *)
+PROCEDURE Answer*(stream: STRING; strictly: BOOLEAN): STRING;
+VAR count, d, i, versions: INTEGER; v: Value; s: STRING;
+BEGIN
+  syntax := FALSE; duplicate := FALSE; unsupported := FALSE;
+  (* UTF-16 and UTF-32, by their first bytes. [5.2] *)
+  IF LEN(stream) >= P.Most THEN s := "?"
+  ELSIF (LEN(stream) > 1) & ((stream[0] = "\0") OR (stream[0] < "\u{80}") & (stream[1] = "\0")) THEN s := "!unsupported"
+  ELSE
+    P.Load(stream); count := P.Read(strictly);
+    IF count = -2 THEN s := "?" ELSIF count = -1 THEN s := "!duplicate syntax unsupported"
+    ELSIF count >= 0 THEN
+      FOR d := 0 TO count - 1 DO
+        keyCount := 0; nameCount := 0; handleCount := 0; versions := 0;
+        FOR i := 0 TO P.directiveCount[d] - 1 DO Directive(P.directives[d, i, 0], P.directives[d, i, 1], versions) END;
+        Show(P.roots[d], v); IF d > 0 THEN s := s + "\u{1e}" END; s := s + v.shown
+      END;
+      IF syntax OR duplicate OR unsupported THEN
+        s := "!"; IF duplicate THEN s := s + " duplicate" END; IF syntax THEN s := s + " syntax" END; IF unsupported THEN s := s + " unsupported" END;
+        s := "!" + Part(s, 2, LEN(s))
+      END
+    END
+  END
+RETURN s
+END Answer;
+END Reference.

@@ -1,0 +1,899 @@
+(* What the seeded comparison in tests/oracle cannot show: examples of the
+   specification with the values that it gives for them, messages, places,
+   paths, limits, files, writing, and what stays unchanged. *)
+MODULE Main;
+IMPORT YAML, Console := IO.Console, Files := IO.Files, IO, Math, Text, Time;
+
+CONST Longest = 9223372036854775807;
+
+VAR clock: Time.Clock; started: Time.Instant;
+
+PROCEDURE Complain(text, got: STRING);
+BEGIN ASSERT(Console.ErrorLine(text + "\n--- got " + got) = 0)
+END Complain;
+
+PROCEDURE Says(text: STRING; status: INTEGER; sentence: STRING);
+VAR doc: YAML.Value; err: YAML.Error; got: INTEGER;
+BEGIN
+  got := YAML.Parse(text, doc, err);
+  IF (got # status) OR (YAML.Explain(err) # sentence) THEN Complain(text, YAML.Explain(err)) END;
+  ASSERT((got = status) & (err.code = status));
+  ASSERT(YAML.Explain(err) = sentence); ASSERT(YAML.Kind(doc) = YAML.None)
+END Says;
+
+PROCEDURE Good(text: STRING; VAR doc: YAML.Value);
+VAR err: YAML.Error;
+BEGIN
+  IF YAML.Parse(text, doc, err) # YAML.Ok THEN Complain(text, YAML.Explain(err)) END;
+  ASSERT((err.code = YAML.Ok) & (err.line = 0) & (err.offset = -1) & (YAML.Explain(err) = "no error"))
+END Good;
+
+(* The value as JSON, but with single quotes, and other kinds than texts by
+   their source. *)
+PROCEDURE Shown(v: YAML.Value): STRING;
+VAR s, text: STRING; item: YAML.Value; i: INTEGER;
+BEGIN
+  IF YAML.Kind(v) > YAML.Array THEN
+    ASSERT(YAML.GetSource(v, "", text) = YAML.Ok);
+    IF YAML.Kind(v) = YAML.String THEN ASSERT(Text.Replace(text, "\n", "/n", text)); s := "'" + text + "'"
+    ELSIF YAML.Kind(v) = YAML.Null THEN s := "null"
+    ELSE s := text END
+  ELSE
+    i := 0;
+    WHILE YAML.Next(v, i, item) DO
+      IF i > 1 THEN s := s + ", " END;
+      IF YAML.Kind(v) = YAML.Map THEN s := s + (YAML.Key(item) + ": ") END;
+      s := s + Shown(item)
+    END;
+    IF YAML.Kind(v) = YAML.Map THEN s := "{" + s + "}" ELSE s := "[" + s + "]" END
+  END
+RETURN s
+END Shown;
+
+PROCEDURE Reads(text, want: STRING);
+VAR doc: YAML.Value;
+BEGIN
+  Good(text, doc); IF Shown(doc) # want THEN Complain(text, Shown(doc)) END;
+  ASSERT(Shown(doc) = want)
+END Reads;
+
+PROCEDURE ReadsAll(text, want: STRING);
+VAR docs: YAML.Value; err: YAML.Error;
+BEGIN
+  IF (YAML.ParseAll(text, docs, err) # YAML.Ok) OR (Shown(docs) # want) THEN Complain(text, YAML.Explain(err) + Shown(docs)) END;
+  ASSERT((err.code = YAML.Ok) & (Shown(docs) = want))
+END ReadsAll;
+
+(* Examples of yaml.org/spec/1.2.2 by their numbers, with the values that the
+   specification shows beside them. *)
+PROCEDURE Examples;
+BEGIN
+  (* 2.1 *) Reads("- Mark McGwire\n- Sammy Sosa\n- Ken Griffey\n", "['Mark McGwire', 'Sammy Sosa', 'Ken Griffey']");
+  (* 2.2 *) Reads("hr:  65    # Home runs\navg: 0.278 # Batting average\nrbi: 147   # Runs Batted In\n", "{hr: 65, avg: 0.278, rbi: 147}");
+  (* 2.3 *) Reads("american:\n- Boston Red Sox\n- Detroit Tigers\n- New York Yankees\nnational:\n- New York Mets\n- Chicago Cubs\n- Atlanta Braves\n",
+    "{american: ['Boston Red Sox', 'Detroit Tigers', 'New York Yankees'], national: ['New York Mets', 'Chicago Cubs', 'Atlanta Braves']}");
+  (* 2.4 *) Reads("-\n  name: Mark McGwire\n  hr:   65\n  avg:  0.278\n-\n  name: Sammy Sosa\n  hr:   63\n  avg:  0.288\n",
+    "[{name: 'Mark McGwire', hr: 65, avg: 0.278}, {name: 'Sammy Sosa', hr: 63, avg: 0.288}]");
+  (* 2.5 *) Reads("- [name        , hr, avg  ]\n- [Mark McGwire, 65, 0.278]\n- [Sammy Sosa  , 63, 0.288]\n",
+    "[['name', 'hr', 'avg'], ['Mark McGwire', 65, 0.278], ['Sammy Sosa', 63, 0.288]]");
+  (* 2.6 *) Reads("Mark McGwire: {hr: 65, avg: 0.278}\nSammy Sosa: {\n    hr: 63,\n    avg: 0.288,\n }\n",
+    "{Mark McGwire: {hr: 65, avg: 0.278}, Sammy Sosa: {hr: 63, avg: 0.288}}");
+  (* 2.7 *) ReadsAll("# Ranking of 1998 home runs\n---\n- Mark McGwire\n- Sammy Sosa\n- Ken Griffey\n\n# Team ranking\n---\n- Chicago Cubs\n- St Louis Cardinals\n",
+    "[['Mark McGwire', 'Sammy Sosa', 'Ken Griffey'], ['Chicago Cubs', 'St Louis Cardinals']]");
+  (* 2.8 *) ReadsAll("---\ntime: 20:03:20\nplayer: Sammy Sosa\naction: strike (miss)\n...\n---\ntime: 20:03:47\nplayer: Sammy Sosa\naction: grand slam\n...\n",
+    "[{time: '20:03:20', player: 'Sammy Sosa', action: 'strike (miss)'}, {time: '20:03:47', player: 'Sammy Sosa', action: 'grand slam'}]");
+  (* 2.10 *) Reads("---\nhr:\n- Mark McGwire\n# Following node labeled SS\n- &SS Sammy Sosa\nrbi:\n- *SS # Subsequent occurrence\n- Ken Griffey\n",
+    "{hr: ['Mark McGwire', 'Sammy Sosa'], rbi: ['Sammy Sosa', 'Ken Griffey']}");
+  (* 2.12 *) Reads("---\n# Products purchased\n- item    : Super Hoop\n  quantity: 1\n- item    : Basketball\n  quantity: 4\n- item    : Big Shoes\n  quantity: 1\n",
+    "[{item: 'Super Hoop', quantity: 1}, {item: 'Basketball', quantity: 4}, {item: 'Big Shoes', quantity: 1}]");
+  (* 2.13 *) Reads("# ASCII Art\n--- |\n  \\//||\\/||\n  // ||  ||__\n", "'\\//||\\/||/n// ||  ||__/n'");
+  (* 2.14 *) Reads("--- >\n  Mark McGwire's\n  year was crippled\n  by a knee injury.\n", "'Mark McGwire's year was crippled by a knee injury./n'");
+  (* 2.15 *) Reads(">\n Sammy Sosa completed another\n fine season with great stats.\n\n   63 Home Runs\n   0.288 Batting Average\n\n What a year!\n",
+    "'Sammy Sosa completed another fine season with great stats./n/n  63 Home Runs/n  0.288 Batting Average/n/nWhat a year!/n'");
+  (* 2.16 *) Reads("name: Mark McGwire\naccomplishment: >\n  Mark set a major league\n  home run record in 1998.\nstats: |\n  65 Home Runs\n  0.278 Batting Average\n",
+    "{name: 'Mark McGwire', accomplishment: 'Mark set a major league home run record in 1998./n', stats: '65 Home Runs/n0.278 Batting Average/n'}");
+  (* 2.17 *) Reads("unicode: \"Sosa did fine.\\u263A\"\ncontrol: \"\\b1998\\t1999\\t2000\\n\"\nhex esc: \"\\x0d\\x0a is \\r\\n\"\n\nsingle: '\"Howdy!\" he cried.'\nquoted: ' # Not a ''comment''.'\ntie-fighter: '|\\-*-/|'\n",
+    "{unicode: 'Sosa did fine.\u{263A}', control: '\u{8}1998\t1999\t2000/n', hex esc: '\r/n is \r/n', single: '\"Howdy!\" he cried.', quoted: ' # Not a 'comment'.', tie-fighter: '|\\-*-/|'}");
+  (* 2.18 *) Reads("plain:\n  This unquoted scalar\n  spans many lines.\n\nquoted: \"So does this\n  quoted scalar.\\n\"\n",
+    "{plain: 'This unquoted scalar spans many lines.', quoted: 'So does this quoted scalar./n'}");
+  (* 5.7 *) Reads("literal: |\n  some\n  text\nfolded: >\n  some\n  text\n", "{literal: 'some/ntext/n', folded: 'some text/n'}");
+  (* 7.5 *) Reads("\"folded \nto a space,\t\n \nto a line feed, or \t\\\n \\ \tnon-content\"", "'folded to a space,/nto a line feed, or \t \tnon-content'");
+  (* 7.9 *) Reads("' 1st non-empty\n\n 2nd non-empty \n\t3rd non-empty '", "' 1st non-empty/n2nd non-empty 3rd non-empty '");
+  (* 7.12 *) Reads("1st non-empty\n\n 2nd non-empty \n\t3rd non-empty\n", "'1st non-empty/n2nd non-empty 3rd non-empty'");
+  (* 7.13 *) Reads("- [ one, two, ]\n- [three ,four]\n", "[['one', 'two'], ['three', 'four']]");
+  (* 7.15 *) Reads("- { one : two , three: four , }\n- {five: six,seven : eight}\n", "[{one: 'two', three: 'four'}, {five: 'six', seven: 'eight'}]");
+  (* 8.2 *) Reads("- |\n detected\n- >\n \n  \n  # detected\n- |1\n  explicit\n- >\n \t\n detected\n", "['detected/n', '/n/n# detected/n', ' explicit/n', '\t/ndetected/n']");
+  (* 8.4 *) Reads("strip: |-\n  text\nclip: |\n  text\nkeep: |+\n  text\n", "{strip: 'text', clip: 'text/n', keep: 'text/n'}");
+  (* 8.6 *) Reads("strip: >-\n\nclip: >\n\nkeep: |+\n\n", "{strip: '', clip: '', keep: '/n'}");
+  (* 8.10 *) Reads(">\n\n folded\n line\n\n next\n line\n   * bullet\n\n   * list\n   * lines\n\n last\n line\n\n# Comment\n",
+    "'/nfolded line/nnext line/n  * bullet/n/n  * list/n  * lines/n/nlast line/n'");
+  (* 8.22 *) Reads("sequence: !!seq\n- entry\n- !!seq\n - nested\nmapping: !!map\n foo: bar\n", "{sequence: ['entry', ['nested']], mapping: {foo: 'bar'}}");
+  (* 10.3, the core schema, 10.8 and 10.9 *)
+  Reads("A null: null\nBooleans: [ true, True, false, FALSE ]\nIntegers: [ 0, 0o7, 0x3A, -19 ]\nFloats: [ 0., -0.0, .5, +12e03, -2E+05 ]\nAlso floats: [ .inf, -.Inf, +.INF, .NAN ]\n",
+    "{A null: null, Booleans: [true, True, false, FALSE], Integers: [0, 0o7, 0x3A, -19], Floats: [0., -0.0, .5, +12e03, -2E+05], Also floats: [.inf, -.Inf, +.INF, .NAN]}")
+END Examples;
+
+PROCEDURE Messages;
+VAR indent: STRING;
+BEGIN
+  (* The usual mistakes first. *)
+  Says("a: 1\n\tb: 2", YAML.Syntax, "line 2, column 1: a tab cannot indent a line; use spaces");
+  Says("a:\n  b: 1\n  \tc: 2", YAML.Syntax, "line 3, column 3: a tab cannot indent a line; use spaces");
+  Says("-\ta: 1", YAML.Syntax, "line 1, column 2: a tab cannot indent a line; use spaces");
+  Says("a: [\n\t1]", YAML.Syntax, "line 2, column 1: a tab cannot indent a line; use spaces");
+  Says("a: \"x\n\ty\"", YAML.Syntax, "line 2, column 1: a tab cannot indent a line; use spaces");
+  Says("a: |\n  x\n\ty", YAML.Syntax, "line 3, column 1: a tab cannot indent a line; use spaces");
+  indent := " spaces, but the entries above that it can belong to have ";
+  Says("a:\n    b: 1\n  c: 2", YAML.Syntax, "line 3, column 3: this line is indented by 2" + indent + "0 or 4");
+  Says("a:\n   b:\n     - c\n    - d", YAML.Syntax, "line 4, column 5: this line is indented by 4" + indent + "3 or 5");
+  Says("a: 'x'\n  b: 2", YAML.Syntax, "line 2, column 3: this line is indented by 2" + indent + "0");
+  Says("a: 1\n  b: 2", YAML.Syntax,
+       "line 2, column 3: this line is indented deeper than the key above, so it goes on with the text from line 1 and cannot be a key");
+  Says("port:80\nhost: x", YAML.Syntax, "line 1, column 5: a space is missing after this colon");
+  Says("a: 1\nport:80", YAML.Syntax, "line 2, column 5: a space is missing after this colon");
+  Says("'a':1", YAML.Syntax, "line 1, column 4: a space is missing after this colon");
+  Says("{a:[1]}", YAML.Syntax, "line 1, column 3: a space is missing after this colon");
+  Says("- a\n-b", YAML.Syntax, "line 2, column 1: a space is missing after this -");
+  Says("a:\n- b\n-c", YAML.Syntax, "line 3, column 1: a space is missing after this -");
+  Says("a: 1\n?b", YAML.Syntax, "line 2, column 1: a space is missing after this ?");
+  Says("a: 'b'#c", YAML.Syntax, "line 1, column 7: a space is missing before this #");
+  Says("a:\n  b\n  c: 1", YAML.Syntax,
+       "line 3, column 3: this line is indented deeper than the key above, so it goes on with the text from line 2 and cannot be a key");
+  Says("a: b: c", YAML.Syntax,
+       "line 1, column 4: a key cannot stand here; put it on the next line, or put quotes around a text that has a colon and a space");
+  Says("a: - b", YAML.Syntax, "line 1, column 4: a list cannot start here; put its first - on the next line");
+  Says("- &x - b", YAML.Syntax, "line 1, column 6: a list cannot start behind an anchor or a tag; put its first - on the next line");
+  Says("a: 1\nb", YAML.Syntax, "line 2, column 2: expected a colon and a space after this key; further lines of a text need a deeper indentation");
+  Says("key\nb: 1", YAML.Syntax, "line 1, column 4: expected a colon and a space after this key; further lines of a text need a deeper indentation");
+  Says("- a\nb: 1", YAML.Syntax, "line 2, column 1: expected - and a space, as for the other entries of this list");
+  Says("a: 1\n- b", YAML.Syntax, "line 2, column 1: expected a key; the lines above with this indentation have keys, not entries of a list");
+  Says("'a\n b': 1", YAML.Syntax, "line 2, column 4: a key must be on one line, together with its colon");
+  Says("[a\n: 1]", YAML.Syntax, "line 2, column 1: a key must be on one line, together with its colon");
+  (* Quotes and brackets. *)
+  Says("a: 'it's'", YAML.Syntax,
+       "line 1, column 8: expected the end of the line after the closing quote; a quote inside a text is written \\\" or, in single quotes, ''");
+  Says("x: 1\na: \"b\nc: 1", YAML.Syntax,
+       "line 3, column 1: the text in quotes goes on here, so this line needs an indentation of at least 1 space");
+  Says("a:\n  b: \"c\n d\"", YAML.Syntax,
+       "line 3, column 2: the text in quotes goes on here, so this line needs an indentation of at least 3 spaces");
+  Says("a: 'b", YAML.Syntax, "line 1, column 4: the quote that starts here is never closed");
+  Says("a: [1,\n  [2]", YAML.Syntax, "line 1, column 4: the bracket that starts here is never closed");
+  Says("a: [1,\n  [2", YAML.Syntax, "line 2, column 3: the bracket that starts here is never closed");
+  Says("a: [1,\nb: 2]", YAML.Syntax, "line 2, column 1: the brackets are still open here, so this line needs an indentation of at least 1 space");
+  Says("[a\n---\n]", YAML.Syntax, "line 2, column 1: --- or ... at the start of a line ends the document, but a quote or a bracket is still open");
+  Says("'a\n... \n'", YAML.Syntax, "line 2, column 1: --- or ... at the start of a line ends the document, but a quote or a bracket is still open");
+  Says("[a b: c {]", YAML.Syntax, "line 1, column 9: expected a comma or ] after the value");
+  Says("{a: 'b' c}", YAML.Syntax, "line 1, column 9: expected a comma or } after the value");
+  Says("[a,,b]", YAML.Syntax, "line 1, column 4: expected a value");
+  Says("[- a]", YAML.Syntax, "line 1, column 2: this block style cannot stand inside [ ] or { }");
+  Says("a: \"\\q\"", YAML.Syntax,
+       "line 1, column 5: expected one of \\0 \\a \\b \\t \\n \\v \\f \\r \\e \\\" \\/ \\\\ \\N \\_ \\L \\P \\xXX \\uXXXX \\UXXXXXXXX; in single quotes a backslash is itself");
+  Says("\"\\uD83D\"", YAML.Syntax, "line 1, column 2: expected the code of a Unicode character");
+  Says("\"\\uD83D\\u0041\"", YAML.Syntax, "line 1, column 2: expected the code of a Unicode character");
+  Says("\"\\U00110000\"", YAML.Syntax, "line 1, column 2: expected the code of a Unicode character");
+  Says("a: @b", YAML.Syntax, "line 1, column 4: a text cannot start with this character; put quotes around the text");
+  (* Block texts. *)
+  Says("a: |x\n  b", YAML.Syntax, "line 1, column 5: after | or > only a digit from 1 to 9, + or - and a comment can stand on the same line");
+  Says("a: |0\n  b", YAML.Syntax, "line 1, column 5: after | or > only a digit from 1 to 9, + or - and a comment can stand on the same line");
+  Says("a: |\n    \n  b", YAML.Syntax, "line 2, column 5: this empty line has more spaces than the first line of the text");
+  (* Anchors and tags. *)
+  Says("a: *b", YAML.Syntax, "line 1, column 4: no anchor with this name stands before this alias; put quotes around a text that starts with *");
+  Says("- &a 1\n- *a: 1", YAML.Syntax, "line 2, column 5: a space is missing between this alias and the colon");
+  Says("& a", YAML.Syntax, "line 1, column 1: expected a name after this & or *");
+  Says("[&a[b]]", YAML.Syntax, "line 1, column 2: a space is missing after this anchor or tag");
+  Says("[!!map{}]", YAML.Syntax, "line 1, column 2: a space is missing after this anchor or tag");
+  Says("a: &a[b]", YAML.Syntax, "line 1, column 4: a space is missing after this anchor or tag");
+  Reads("[&a, !!str, {&b : c}]", "[null, '', {: 'c'}]");
+  Says("&a &b c", YAML.Syntax, "line 1, column 4: a value can have only one anchor");
+  Says("&a\n&b c", YAML.Syntax, "line 2, column 1: a value can have only one anchor");
+  Says("!!str !!str c", YAML.Syntax, "line 1, column 7: a value can have only one tag");
+  Says("- &a 1\n- !!int *a", YAML.Syntax, "line 2, column 9: an alias cannot have an anchor or a tag");
+  Says("!<> a", YAML.Syntax, "line 1, column 1: this tag is not written correctly");
+  Says("!e!str a", YAML.Syntax, "line 1, column 1: no %TAG directive defines the start of this tag");
+  Says("!!int 1.5", YAML.Syntax, "line 1, column 1: the value does not fit its tag");
+  Says("!!map [a]", YAML.Syntax, "line 1, column 1: the value does not fit its tag");
+  (* Documents. *)
+  Says("%YAML 1\n---", YAML.Syntax, "line 1, column 7: this directive is not written correctly");
+  Says("%YAML 1.2\n%YAML 1.2\n---", YAML.Syntax, "line 2, column 1: this directive is given twice");
+  Says("%YAML 1.2\na", YAML.Syntax, "line 2, column 1: expected --- after the directives");
+  Says("[a]\nb", YAML.Syntax, "line 2, column 1: the document is complete here; another one needs a line with --- before it");
+  Says("a: 1\n---\nb: 2", YAML.ManyDocuments, "line 2, column 1: a second document starts here, but only one was expected");
+  Says("[a] b", YAML.Syntax, "line 1, column 5: expected the end of the line");
+  Says("a: \u{7}", YAML.Syntax, "line 1, column 4: a control character cannot stand here; in double quotes it can be written as an escape such as \\x07");
+  Says("a: \u{feff}", YAML.Syntax, "line 1, column 4: a byte order mark cannot stand inside a document")
+END Messages;
+
+PROCEDURE Refusals;
+VAR same: STRING; doc: YAML.Value; err: YAML.Error;
+BEGIN
+  Says("a: !point {x: 1}", YAML.Unsupported, "line 1, column 4: only the tags !!str !!int !!float !!bool !!null !!map and !!seq are supported");
+  Says("!!python/object:os.system x", YAML.Unsupported,
+       "line 1, column 1: only the tags !!str !!int !!float !!bool !!null !!map and !!seq are supported");
+  Says("? [a, b]\n: c", YAML.Unsupported, "line 1, column 3: a list or a map as a key is not supported");
+  Says("{a: 1}: c", YAML.Unsupported, "line 1, column 1: a list or a map as a key is not supported");
+  Says("b: 1\n[a]: c", YAML.Unsupported, "line 2, column 1: a list or a map as a key is not supported");
+  Says("[[a]: c]", YAML.Unsupported, "line 1, column 2: a list or a map as a key is not supported");
+  Says("a: &x\n  b: 1\nc:\n  <<: *x", YAML.Unsupported,
+       "line 4, column 3: the merge key << is not part of YAML 1.2; set mergeKeys in Limits to read it, or put it in quotes to have an ordinary key");
+  Reads("\"<<\": 1\na: <<", "{<<: 1, a: '<<'}");
+  same := " have the same text but different types, which is not supported";
+  Says("1: a\n'1': b", YAML.Unsupported, "line 2, column 1: this key and the key on line 1" + same);
+  Says("0xffffffffffffffffff: a", YAML.Unsupported, "line 1, column 1: a key in base 8 or 16 that does not fit in 64 bits is not supported");
+  Says("&a [*a]", YAML.Unsupported, "line 1, column 5: this alias stands inside the value that it names, which is not supported");
+  Says("&a\nb: {c: [*a]}", YAML.Unsupported, "line 2, column 9: this alias stands inside the value that it names, which is not supported");
+  Says("- &a 1\n- &a\n  *a : 1", YAML.Unsupported, "line 3, column 3: this alias stands inside the value that it names, which is not supported");
+  Says("%YAML 2.0\n--- a", YAML.Unsupported, "line 1, column 7: only version 1 of YAML is supported");
+  Says("\u{0}a", YAML.Unsupported, "line 1, column 1: this is UTF-16 or UTF-32; only UTF-8 is supported");
+  (* The newest anchor counts, also while an older value is still open. *)
+  ASSERT(YAML.ParseAll("a: &a 1\n---\nb: *a", doc, err) = YAML.Syntax);
+  ASSERT(YAML.Explain(err) = "line 3, column 4: no anchor with this name stands before this alias; put quotes around a text that starts with *");   (* anchors end with their document *)
+  ASSERT(YAML.ParseAll("%TAG !e! tag:yaml.org,2002:\n---\n!e!str 1\n---\n!e!str 1\n", doc, err) = YAML.Syntax);
+  ASSERT(YAML.Explain(err) = "line 5, column 1: no %TAG directive defines the start of this tag");
+  Reads("- &a 1\n- *a\n- &a 2\n- *a", "[1, 1, 2, 2]");
+  Reads("a: &x\n  &x b: 1\nc: *x", "{a: {b: 1}, c: 'b'}");
+  Good("a: &a {b: [1, {c: 2}]}\nd: *a", doc); ASSERT(Shown(doc) = "{a: {b: [1, {c: 2}]}, d: {b: [1, {c: 2}]}}")
+END Refusals;
+
+PROCEDURE Clashes;
+BEGIN
+  Says("a: 1\nb: 2\na: 3", YAML.Duplicate, "line 3, column 1: the key a is already defined on line 1");
+  Says("s:\n  - x\n  - {a: 1, \"a\": 2}", YAML.Duplicate, "line 3, column 12: the key s[1].a is already defined on line 3");
+  Says("0x10: a\n16: b", YAML.Duplicate, "line 2, column 1: the key 0x10 is already defined on line 1");
+  Says("1.0: a\n1.00: b", YAML.Duplicate, "line 2, column 1: the key \"1.0\" is already defined on line 1");
+  Says("0.0: a\n-0.0: b", YAML.Duplicate, "line 2, column 1: the key \"0.0\" is already defined on line 1");
+  Says("~: a\nnull: b", YAML.Duplicate, "line 2, column 1: the key \"~\" is already defined on line 1");
+  Says("true: a\nTrue: b", YAML.Duplicate, "line 2, column 1: the key true is already defined on line 1");
+  Says("99999999999999999999: a\n+099999999999999999999: b", YAML.Duplicate,
+       "line 2, column 1: the key 99999999999999999999 is already defined on line 1");
+  Says("&k a: 1\n*k : 2", YAML.Duplicate, "line 2, column 1: the key a is already defined on line 1");
+  Says("\"\\n\\x85\u{202e}\": 1\n\"\\n\\x85\u{202e}\": 2", YAML.Duplicate, "line 2, column 1: the key \"\\u000a\\u0085\\u202e\" is already defined on line 1");
+  Reads("1: a\n1.0: b\n-1: c\n'~': d\ntrue: e", "{1: 'a', 1.0: 'b', -1: 'c', ~: 'd', true: 'e'}")
+END Clashes;
+
+PROCEDURE Kinds;
+CONST File = "t: [no, on, yes, y, off, 2026-12-26, 12:30:45, 1_000, 0b1, '1', \"\", 0o8, 0xg, 1e, .e1, +, '-', .Nan, tRUE, nil, 1.2.3, + 1]\ni: [0, 012, -7, +9223372036854775807, -9223372036854775808, 0o777, 0xFf]\nf: [1.5, 1., .5, -1.e2, 1e3, 1E-3, 9223372036854775808.0, .inf, -.INF]\nn: [~, null, Null, NULL, ]\nb: [true, True, TRUE, false, False, FALSE]\n";
+VAR doc, list, item, none: YAML.Value; i, n: INTEGER; x: REAL; s: STRING; b: BOOLEAN;
+
+  PROCEDURE All(path: STRING; kind: INTEGER);
+  BEGIN
+    ASSERT(YAML.Get(doc, path, list) = YAML.Ok); i := 0;
+    WHILE YAML.Next(list, i, item) DO
+      IF YAML.Kind(item) # kind THEN ASSERT(YAML.GetSource(item, "", s) = YAML.Ok); Complain(YAML.Path(item), s) END;
+      ASSERT(YAML.Kind(item) = kind)
+    END;
+    ASSERT(i > 3)
+  END All;
+
+  PROCEDURE Int(path: STRING; want: INTEGER);
+  BEGIN ASSERT((YAML.GetInt(doc, path, n) = YAML.Ok) & (n = want))
+  END Int;
+
+  PROCEDURE Real(path: STRING; want: REAL);
+  BEGIN ASSERT((YAML.GetReal(doc, path, x) = YAML.Ok) & (x = want))
+  END Real;
+
+BEGIN
+  Good(File, doc);
+  All("t", YAML.String); All("i", YAML.Integer); All("f", YAML.Float); All("n", YAML.Null); All("b", YAML.Boolean);
+  ASSERT(YAML.Kind(doc) = YAML.Map); ASSERT(YAML.Kind(none) = YAML.None);
+  Int("i[1]", 12); Int("i[3]", 9223372036854775807); Int("i[4]", -9223372036854775807 - 1); Int("i[5]", 511); Int("i[6]", 255);
+  Real("f[0]", 1.5); Real("f[1]", 1.0); Real("f[2]", 0.5); Real("f[3]", -100.0); Real("f[5]", 0.001); Real("i[1]", 12.0);
+  Real("f[6]", 9223372036854775808.0);
+  ASSERT((YAML.GetReal(doc, "f[8]", x) = YAML.Ok) & (x < -1.7E308) & (x - x # 0.0));
+  ASSERT((YAML.GetBool(doc, "b[2]", b) = YAML.Ok) & b); ASSERT((YAML.GetBool(doc, "b[5]", b) = YAML.Ok) & ~b);
+  ASSERT((YAML.GetSource(doc, "i[1]", s) = YAML.Ok) & (s = "012")); ASSERT((YAML.GetSource(doc, "n[0]", s) = YAML.Ok) & (s = "~"));
+  ASSERT((YAML.GetSource(doc, "t[5]", s) = YAML.Ok) & (s = "2026-12-26"));
+
+  (* Another type is WrongType, and changes nothing. *)
+  n := -7; x := 2.5; b := TRUE; s := "kept";
+  ASSERT((YAML.GetInt(doc, "f[0]", n) = YAML.WrongType) & (n = -7)); ASSERT((YAML.GetInt(doc, "t[9]", n) = YAML.WrongType) & (n = -7));
+  ASSERT((YAML.GetInt(doc, "n[0]", n) = YAML.WrongType) & (n = -7)); ASSERT((YAML.GetText(doc, "i[0]", s) = YAML.WrongType) & (s = "kept"));
+  ASSERT((YAML.GetText(doc, "n[3]", s) = YAML.WrongType) & (s = "kept")); ASSERT((YAML.GetSource(doc, "n", s) = YAML.WrongType) & (s = "kept"));
+  ASSERT((YAML.GetBool(doc, "t[0]", b) = YAML.WrongType) & b); ASSERT((YAML.GetReal(doc, "t[0]", x) = YAML.WrongType) & (x = 2.5));
+  Real("i[3]", 9223372036854775808.0); Real("i[4]", -9223372036854775808.0);
+
+  (* An integer beyond 64 bits does not stop the rest of the file. *)
+  Good("a: 9223372036854775808\nb: -9223372036854775809\nc: 0x8000000000000000\nd: 0o1000000000000000000000\ne: 1", doc);
+  ASSERT((YAML.GetInt(doc, "a", n) = YAML.Overflow) & (YAML.GetInt(doc, "b", n) = YAML.Overflow) & (YAML.GetInt(doc, "c", n) = YAML.Overflow) &
+         (YAML.GetInt(doc, "d", n) = YAML.Overflow) & (n = -7));
+  Real("a", 9223372036854775808.0); Real("c", 9223372036854775808.0); Real("d", 9223372036854775808.0);
+  ASSERT((YAML.GetSource(doc, "a", s) = YAML.Ok) & (s = "9223372036854775808")); Int("e", 1);
+
+  (* Rounded once, to even: 2^64 + 2^11 is half way, and one more is not. *)
+  Good("[0x10000000000000800, 0x10000000000000801, 0x10000000000001800, 0x1000000000000080000000001, 9007199254740993, -9007199254740995, 18446744073709553665]", doc);
+  Real("[0]", 18446744073709551616.0); Real("[1]", 18446744073709555712.0); Real("[2]", 18446744073709559808.0);
+  Real("[3]", 79228162514264355185729994752.0); Real("[4]", 9007199254740992.0); Real("[5]", -9007199254740996.0); Real("[6]", 18446744073709555712.0);
+  ASSERT(Text.Repeat("9", 400, s)); Good("[" + s + ", 0x1" + s + "]", doc); x := 2.5;
+  ASSERT((YAML.GetReal(doc, "[0]", x) = YAML.Overflow) & (YAML.GetReal(doc, "[1]", x) = YAML.Overflow) & (x = 2.5));
+
+  (* A float beyond the largest REAL is no infinity, and one that is too small is 0. *)
+  Good("[1e999, -1e999, !!float 1e400, 1.8e308, 1.7976931348623157e308, 1e-999, .inf, -.INF, !!float .inf, 1.0]", doc);
+  FOR i := 0 TO 3 DO ASSERT(YAML.GetReal(doc, "[" + Text.FromInt(i) + "]", x) = YAML.Overflow); ASSERT((x = 2.5) & (YAML.RealOr(doc, "[" + Text.FromInt(i) + "]", 7.0) = 7.0)) END;
+  ASSERT((YAML.GetSource(doc, "[0]", s) = YAML.Ok) & (s = "1e999")); Real("[4]", 1.7976931348623157E308); Real("[5]", 0.0);
+  ASSERT((YAML.GetReal(doc, "[6]", x) = YAML.Ok) & (x > 1.7E308)); ASSERT((YAML.GetReal(doc, "[7]", x) = YAML.Ok) & (x < -1.7E308)); ASSERT((YAML.GetReal(doc, "[8]", x) = YAML.Ok) & (x > 1.7E308));
+
+  (* Tags. *)
+  Reads("[!!str 1, ! 1, !!str , !!str ~, ! , !<tag:yaml.org,2002:str> true]", "['1', '1', '', '~', '', 'true']");
+  Good("[!!float 1, !!int '7', !!bool \"true\", !!null '', !!st%72 1]", doc);
+  i := 5; ASSERT(~YAML.Next(doc, i, item) & (i = 5)); i := 0;
+  ASSERT(YAML.Next(doc, i, item) & (YAML.Kind(item) = YAML.Float)); ASSERT(YAML.Next(doc, i, item) & (YAML.Kind(item) = YAML.Integer));
+  ASSERT(YAML.Next(doc, i, item) & (YAML.Kind(item) = YAML.Boolean)); ASSERT(YAML.Next(doc, i, item) & (YAML.Kind(item) = YAML.Null));
+  ASSERT(YAML.Next(doc, i, item) & (YAML.Kind(item) = YAML.String));
+  (* The anchor of a key is that of the key, not of the map that it begins. *)
+  Reads("[&x a: b, *x]", "[{a: 'b'}, 'a']");
+  Reads("%TAG !e! tag:yaml.org,2002:\n%TAG ! tag:yaml.org,2002:\n---\n[!e!str 1, !str 2, ! 3]", "['1', '2', '3']")
+END Kinds;
+
+PROCEDURE Paths;
+VAR doc, item, again: YAML.Value; err: YAML.Error; n: INTEGER; s: STRING;
+
+  PROCEDURE Asks(path: STRING; want: INTEGER);
+  BEGIN n := -7; ASSERT((YAML.GetInt(doc, path, n) = want) & (n = -7))
+  END Asks;
+
+  PROCEDURE Finds(path: STRING; want, line, column: INTEGER);
+  BEGIN
+    ASSERT((YAML.GetInt(doc, path, n) = YAML.Ok) & (n = want));
+    ASSERT(YAML.Get(doc, path, item) = YAML.Ok); ASSERT((YAML.Line(item) = line) & (YAML.Column(item) = column));
+    ASSERT((YAML.Get(doc, YAML.Path(item), again) = YAML.Ok) & (YAML.Path(again) = YAML.Path(item)))
+  END Finds;
+
+BEGIN
+  Good("# c\nserver:\n  port: 1\n  \"a.b\": 2\n  8080: 3\nlist:\n- 4\n-\n  - 5\n  - {é: 6, x: 7}\nempty:\n\"\": 8\n'q\"\\': 9\n? k\n: 10\n", doc);
+  Finds("server.port", 1, 3, 3); Finds("server.\"a.b\"", 2, 4, 3); Finds("server.'a.b'", 2, 4, 3); Finds("server.8080", 3, 5, 3);
+  Finds("list[0]", 4, 7, 3); Finds("list[1][0]", 5, 9, 5); Finds("list[1][1].\"é\"", 6, 10, 6); Finds("list[1][1].x", 7, 10, 12);
+  Finds("\"\"", 8, 12, 1); Finds("\"q\\\"\\\\\"", 9, 13, 1); Finds("k", 10, 14, 3);
+  Asks("server.host", YAML.Missing); Asks("list[2]", YAML.Missing); Asks("empty.a.b", YAML.Missing); Asks("empty[0]", YAML.Missing);
+  Asks("server", YAML.WrongType); Asks("server[0]", YAML.WrongType); Asks("list.a", YAML.WrongType); Asks("server.port.x", YAML.WrongType);
+  Asks("empty", YAML.WrongType);
+  Asks("server.", YAML.InvalidPath); Asks(".server", YAML.InvalidPath); Asks("server port", YAML.InvalidPath); Asks("list[x]", YAML.InvalidPath);
+  Asks("list[", YAML.InvalidPath); Asks("list[]", YAML.InvalidPath); Asks("list[0", YAML.InvalidPath); Asks("none.x y", YAML.InvalidPath);
+  Asks("server.'a", YAML.InvalidPath); Asks("server.'a\nb'", YAML.InvalidPath); Asks("list[99999999999999999999999]", YAML.Missing);
+  ASSERT((YAML.Line(doc) = 2) & (YAML.Column(doc) = 1) & (YAML.Path(doc) = "") & (YAML.Key(doc) = ""));
+  ASSERT((YAML.Get(doc, "", item) = YAML.Ok) & (YAML.Count(item) = 6));
+  ASSERT((YAML.Get(doc, "server.8080", item) = YAML.Ok) & (YAML.Key(item) = "8080") & (YAML.Path(item) = "server.8080"));
+
+  (* What an alias adds has the place where it is written. *)
+  Good("a: &a\n  b: 1\nc: *a", doc); Finds("c.b", 1, 2, 3); ASSERT((YAML.Get(doc, "c", item) = YAML.Ok) & (YAML.Line(item) = 3));
+
+  (* Streams. *)
+  ASSERT(YAML.ParseAll("---\na: 1\n---\n- 2\n...\n# c\n%YAML 1.2\n---\n", doc, err) = YAML.Ok);
+  ASSERT(Shown(doc) = "[{a: 1}, [2], null]"); Finds("[0].a", 1, 2, 1); Finds("[1][0]", 2, 4, 3);
+  ASSERT((YAML.ParseAll("# c\n", doc, err) = YAML.Ok) & (YAML.Kind(doc) = YAML.Array) & (YAML.Count(doc) = 0));
+  Good("", doc); ASSERT(YAML.Kind(doc) = YAML.Null); Asks("a", YAML.Missing);
+  Good("\n# c\n...\n", doc); ASSERT(YAML.Kind(doc) = YAML.Null);
+  Good("\u{feff}a: 1", doc); Finds("a", 1, 1, 1);
+  Good("a: 1\r\nb: 2\rc: 3", doc); Finds("b", 2, 2, 1); Finds("c", 3, 3, 1);
+  ASSERT((YAML.Quote("a-B_9") = "a-B_9") & (YAML.Quote("") = "\"\"") & (YAML.Quote("a.b") = "\"a.b\"") & (YAML.Quote("\"\\\n") = "\"\\\"\\\\\\u000a\""));
+  (* Text as JSON writes it. *)
+  Good("{\"a\":[1,\"\\ud83d\\udc1f\\/\"],\n\t\"b\":{}}", doc); ASSERT((YAML.GetText(doc, "a[1]", s) = YAML.Ok) & (s = "\u{1f41f}/"))
+END Paths;
+
+(* The merge key << of YAML 1.1. *)
+PROCEDURE MergeKeys;
+CONST Compose = "x: &base\n  image: a\n  env: {A: 1, B: 2}\nweb:\n  image: b\n  <<: *base\n  port: 80\n";
+      Reason = "the value of the merge key << must be a map or a list of maps";
+VAR doc, kept, item: YAML.Value; err: YAML.Error; limits: YAML.Limits; s, part: STRING; n, i: INTEGER;
+
+  PROCEDURE Gives(text, want: STRING);
+  BEGIN
+    IF YAML.ParseBytesWithin(Text.Encode(text), limits, doc, err) # YAML.Ok THEN Complain(text, YAML.Explain(err)) END;
+    IF Shown(doc) # want THEN Complain(text, Shown(doc)) END;
+    ASSERT((err.code = YAML.Ok) & (Shown(doc) = want))
+  END Gives;
+
+  PROCEDURE Refuses(text: STRING; status: INTEGER; sentence: STRING);
+  BEGIN
+    doc := kept; n := YAML.ParseBytesWithin(Text.Encode(text), limits, doc, err);
+    IF (n # status) OR (YAML.Explain(err) # sentence) THEN Complain(text, YAML.Explain(err)) END;
+    ASSERT((n = status) & (YAML.Explain(err) = sentence));
+    ASSERT((YAML.GetInt(doc, "kept", n) = YAML.Ok) & (n = 1))
+  END Refuses;
+
+BEGIN
+  Good("kept: 1", kept);
+  YAML.Defaults(limits); limits.mergeKeys := TRUE;
+  Gives(Compose, "{x: {image: 'a', env: {A: 1, B: 2}}, web: {image: 'b', port: 80, env: {A: 1, B: 2}}}");
+  ASSERT((YAML.Get(doc, "web.env.B", item) = YAML.Ok) & (YAML.Line(item) = 3) & (YAML.Column(item) = 15) & (YAML.Path(item) = "web.env.B"));
+  ASSERT((YAML.Get(doc, "web", item) = YAML.Ok) & (YAML.Count(item) = 3));
+  (* The example of yaml.org/type/merge.html. *)
+  Gives("- &CENTER { x: 1, y: 2 }\n- &LEFT { x: 0, y: 2 }\n- &BIG { r: 10 }\n- &SMALL { r: 1 }\n- # Merge one map\n  << : *CENTER\n  r: 10\n  label: center/big\n- # Merge multiple maps\n  << : [ *CENTER, *BIG ]\n  label: center/big\n- # Override\n  << : [ *BIG, *LEFT, *SMALL ]\n  x: 1\n  label: center/big\n",
+    "[{x: 1, y: 2}, {x: 0, y: 2}, {r: 10}, {r: 1}, {r: 10, label: 'center/big', x: 1, y: 2}, {label: 'center/big', x: 1, y: 2, r: 10}, {x: 1, label: 'center/big', r: 10, y: 2}]");
+  (* Every way to write it. *)
+  Gives("<<: {a: 1}\nb: 2", "{b: 2, a: 1}"); Gives("{<<: [{a: 1}, {a: 2, b: 3}]}", "{a: 1, b: 3}"); Gives("[<<: {a: 1}, ? << : {b: 2}]", "[{a: 1}, {b: 2}]");
+  Gives("? <<\n: a: 1\nb: 2", "{b: 2, a: 1}"); Gives("<<: []\na: 1", "{a: 1}"); Gives("<<: {}", "{}"); Gives("&k <<: {a: 1}", "{a: 1}");
+  Gives("l: &l [{a: 1}, {b: 2}]\nm: {<<: *l}", "{l: [{a: 1}, {b: 2}], m: {a: 1, b: 2}}");
+  Gives("a: &a {<<: {x: 1}, y: 2}\nb: {<<: *a}\nc: *a", "{a: {y: 2, x: 1}, b: {y: 2, x: 1}, c: {y: 2, x: 1}}");
+  Gives("a: &a {x: 1}\nm:\n  <<: &l [*a, &b {y: 2}]\nn: [*l, *b]", "{a: {x: 1}, m: {x: 1, y: 2}, n: [[{x: 1}, {y: 2}], {y: 2}]}");
+  Gives("0x10: a\n<<: {16: b, 17: c}", "{0x10: 'a', 17: 'c'}");                (* the same key, written in another way *)
+  (* What is no merge key. *)
+  Gives("\"<<\": {a: 1}\n<<: {b: 2}\nc: <<", "{<<: {a: 1}, c: '<<', b: 2}"); Gives("!!str <<: 1", "{<<: 1}");
+  ASSERT((YAML.Parse("'<<': [{a: 1}]\nb: {'<<': '<<'}", doc, err) = YAML.Ok) & (YAML.Format(doc) = "{!!str \"<<\": [{a: 1}], b: {!!str \"<<\": \"<<\"}}")); limits.mergeKeys := TRUE;   (* Ruby merges it in quotes *)
+  ASSERT((YAML.FormatIndented(doc, 2) = "!!str \"<<\":\n  - a: 1\nb:\n  !!str \"<<\": \"<<\"\n") & (YAML.ParseWithin(YAML.Format(doc), limits, doc, err) = YAML.Ok)); ASSERT(YAML.Format(doc) = "{!!str \"<<\": [{a: 1}], b: {!!str \"<<\": \"<<\"}}");
+  Gives("- &m <<\n- *m : 1", "['<<', {<<: 1}]");
+  Refuses("<<: 1", YAML.Syntax, "line 1, column 5: " + Reason); Refuses("a: 1\n<<:\nb: 1", YAML.Syntax, "line 2, column 1: " + Reason);
+  Refuses("a: &a 1\nb:\n  <<: *a", YAML.Syntax, "line 3, column 7: " + Reason); Refuses("<<:\n  - {a: 1}\n  - b", YAML.Syntax, "line 3, column 5: " + Reason);
+  Refuses("{<<: [{a: 1}, [{b: 1}]]}", YAML.Syntax, "line 1, column 15: " + Reason); Refuses("{<<}", YAML.Syntax, "line 1, column 2: " + Reason);
+  Refuses("? <<\na: 1", YAML.Syntax, "line 1, column 3: " + Reason);
+  Refuses("<<: {a: 1}\nb: 1\n<<: {c: 1}", YAML.Duplicate, "line 3, column 1: the key \"<<\" is already defined on line 1");
+  Refuses("a: &a\n  <<: *a", YAML.Unsupported, "line 2, column 7: this alias stands inside the value that it names, which is not supported");
+  Refuses("<<: *a", YAML.Syntax, "line 1, column 5: no anchor with this name stands before this alias; put quotes around a text that starts with *");
+  Refuses("1: a\n<<: {'1': b}", YAML.Unsupported,
+          "line 2, column 5: this merges a key with the same text as the key on line 1 but another type, which is not supported");
+
+  (* What is merged counts before it is copied: the map and its two values here, after the six that are written. *)
+  s := "a: &a {x: 1, y: 2}\nb: {<<: *a, z: 3}";
+  limits.aliased := 3; limits.entries := 8; Gives(s, "{a: {x: 1, y: 2}, b: {z: 3, x: 1, y: 2}}");
+  limits.aliased := 2; Refuses(s, YAML.TooLarge, "line 2, column 9: the aliases add more values than the limit");
+  limits.aliased := 0; Refuses(s, YAML.TooLarge, "line 2, column 9: the aliases add more values than the limit");
+  limits.aliased := 3; limits.entries := 7; Refuses(s, YAML.TooLarge, "line 2, column 9: there are more values than the limit");
+  limits.aliased := 3; limits.entries := 8; limits.aliasedBytes := 4; Gives(s, "{a: {x: 1, y: 2}, b: {z: 3, x: 1, y: 2}}");
+  limits.aliasedBytes := 3; Refuses(s, YAML.TooLarge, "line 2, column 9: the aliases add more text than the limit aliasedBytes");
+  (* Each merge adds its four bytes to those before. *)
+  s := "a: &a {x: aaa}\nb: {<<: *a}\nc: {<<: *a}"; limits.aliased := 4; limits.aliasedBytes := 8; Gives(s, "{a: {x: 'aaa'}, b: {x: 'aaa'}, c: {x: 'aaa'}}");
+  limits.aliasedBytes := 7; Refuses(s, YAML.TooLarge, "line 3, column 9: the aliases add more text than the limit aliasedBytes");
+  YAML.Defaults(limits); limits.mergeKeys := TRUE; limits.depth := 2; Gives("a: &a {x: 1}\nb: *a", "{a: {x: 1}, b: {x: 1}}");
+  limits.depth := 100;
+  (* Laughs, and merges that add nothing. *)
+  s := "a0: &a0 {a: 1, b: 2}\n";
+  FOR i := 1 TO 30 DO part := Text.FromInt(i); s := s + ("a" + part + ": &a" + part + " {k" + part + ": *a" + Text.FromInt(i - 1) + ", <<: *a" + Text.FromInt(i - 1) + "}\n") END;
+  ASSERT(YAML.ParseBytesWithin(Text.Encode(s), limits, doc, err) = YAML.TooLarge);
+  s := "a: &a {"; FOR i := 1 TO 1000 DO s := s + ("k" + Text.FromInt(i) + ": 1, ") END; ASSERT(Text.Repeat("*a, ", 5000, part));
+  ASSERT(YAML.ParseBytesWithin(Text.Encode(s + "}\nb: {<<: [" + part + "]}"), limits, doc, err) = YAML.TooLarge)
+END MergeKeys;
+
+(* What the specification refuses and this library allows on purpose. *)
+PROCEDURE Allowed;
+BEGIN
+  Reads("a: [\n  1,\n  2\n]\nb: {\n  c: 3\n}", "{a: [1, 2], b: {c: 3}}");
+  Reads("a: \"x\n\t\n  y\"\nb: x\n\t\n  y", "{a: 'x/ny', b: 'x/ny'}");
+  Reads("a: |\n  x\n   ", "{a: 'x/n '}"); Reads("a: |\n  x\n ", "{a: 'x/n'}"); Reads("- |+\n   ", "['']");
+  Reads("\"a\n \\\n b\"", "'a b'");
+  Reads("--- |2\n   a\n  b", "' a/nb'")
+END Allowed;
+
+(* A key can be 1024 characters long, and longer after a ? and in braces. *)
+PROCEDURE LongKeys;
+VAR key, more: STRING; doc: YAML.Value; err: YAML.Error;
+BEGIN
+  ASSERT(Text.Repeat("é", 1024, key)); more := key + "x";
+  Good(key + ": 1", doc); Good("[" + key + ": 1]", doc); Good("? " + more + "\n: 1", doc); Good("{" + more + ": 1}", doc);
+  ASSERT(YAML.Parse(more + ": 1", doc, err) = YAML.Syntax);
+  ASSERT(YAML.Explain(err) = "line 1, column 1: a key can have at most 1024 characters, unless ? and a space stand before it");
+  ASSERT(YAML.Parse("[" + more + ": 1]", doc, err) = YAML.Syntax)
+END LongKeys;
+
+(* No message holds any of a value, however the file is broken, and nothing
+   traps on any prefix or damage. *)
+PROCEDURE Secrets;
+CONST File = "a: \"hunter\\u0032\"\nb: 'hunter2'\nc: [\"hunter2\", {d: hunter2}, *x]\ne: |\n  hunter2\nf: &hunt !!str hunter2 # c\n- g: hunter2\n";
+VAR doc: YAML.Value; err: YAML.Error; head, tail, extra: STRING; i, k, broken: INTEGER;
+BEGIN
+  broken := 0;
+  FOR i := 0 TO LEN(File) - 1 DO
+    ASSERT(Text.Substr(File, 0, i, head) & Text.Substr(File, i + 1, LEN(File) - i - 1, tail));
+    FOR k := 0 TO 4 DO
+      CASE k OF 0: extra := "" | 1: extra := "\"" | 2: extra := "\n" | 3: extra := ": " | 4: extra := "\t" END;
+      IF YAML.Parse(head + (extra + tail), doc, err) # YAML.Ok THEN INC(broken) END;
+      ASSERT(Text.Find(YAML.Explain(err), "unt") < 0);
+      IF YAML.Parse(head + extra, doc, err) # YAML.Ok THEN INC(broken) END;
+      ASSERT(Text.Find(YAML.Explain(err), "unt") < 0)
+    END
+  END;
+  ASSERT(broken > 600)
+END Secrets;
+
+(* Every byte alone in a comment, a plain text, both quotes and a literal. *)
+PROCEDURE EveryByte;
+VAR b, k, status, want: INTEGER; one: ARRAY 1 OF BYTE; doc: YAML.Value; err: YAML.Error; data: BYTES;
+BEGIN
+  FOR b := 0 TO 255 DO
+    one[0] := b;
+    FOR k := 0 TO 4 DO
+      CASE k OF
+        0: data := Text.Encode("# c") + BYTES(one)
+      | 1: data := Text.Encode("a: b") + BYTES(one) + Text.Encode(" c")
+      | 2: data := Text.Encode("a: 'b") + BYTES(one) + Text.Encode(" c'")
+      | 3: data := Text.Encode("a: \"b") + BYTES(one) + Text.Encode(" c\"")
+      | 4: data := Text.Encode("a: |\n  b") + BYTES(one) + Text.Encode("  c")
+      END;
+      want := YAML.Ok;
+      IF b >= 128 THEN want := YAML.InvalidUTF8
+      ELSIF (b < 32) & (b # 9) & (b # 10) & (b # 13) OR (b = 127) & (k # 2) & (k # 3) THEN want := YAML.Syntax
+      ELSIF (k = 1) & (b = ORD(":")) THEN want := YAML.Syntax
+      ELSIF (k = 2) & (b = ORD("'")) OR (k = 3) & ((b = ORD("\""))) THEN want := YAML.Syntax END;
+      status := YAML.ParseBytes(data, doc, err);
+      IF status # want THEN Complain(Text.FromInt(b) + " " + Text.FromInt(k), YAML.Explain(err)) END;
+      ASSERT(status = want)
+    END
+  END
+END EveryByte;
+
+PROCEDURE Limits;
+VAR limits, wrong: YAML.Limits; doc, kept: YAML.Value; err: YAML.Error; data, none: BYTES; n: INTEGER;
+
+  PROCEDURE Within(status: INTEGER; sentence: STRING);
+  BEGIN
+    doc := kept; ASSERT(YAML.ParseBytesWithin(data, limits, doc, err) = status);
+    IF YAML.Explain(err) # sentence THEN Complain("limit", YAML.Explain(err)) END;
+    ASSERT(YAML.Explain(err) = sentence); IF status # YAML.Ok THEN ASSERT((YAML.GetInt(doc, "kept", n) = YAML.Ok) & (n = 1)) END
+  END Within;
+
+BEGIN
+  Good("kept: 1", kept);
+  YAML.Defaults(limits); ASSERT((limits.bytes = 16777216) & (limits.depth = 100) & (limits.entries = 100000) & (limits.aliased = 10000) & (limits.aliasedBytes = 1048576) & ~limits.mergeKeys);
+  data := Text.Encode("a: &x [1, 2]\nb: *x\nc: {d: *x}");                       (* 11 values, 6 of them from aliases, 3 deep *)
+  limits.bytes := LEN(data); limits.depth := 3; limits.entries := 10; limits.aliased := 6; Within(YAML.Ok, "no error");
+  limits.bytes := LEN(data) - 1; Within(YAML.TooLarge, "the input is larger than the limit"); limits.bytes := LEN(data);
+  limits.depth := 2; Within(YAML.TooLarge, "line 3, column 8: this is nested deeper than the limit"); limits.depth := 3;
+  limits.entries := 9; Within(YAML.TooLarge, "line 3, column 8: there are more values than the limit");
+  limits.entries := 4; Within(YAML.TooLarge, "line 2, column 4: there are more values than the limit");
+  limits.entries := 3; Within(YAML.TooLarge, "line 2, column 1: there are more values than the limit"); limits.entries := 10;
+  limits.aliased := 5; Within(YAML.TooLarge, "line 3, column 8: the aliases add more values than the limit");
+  limits.aliased := 0; Within(YAML.TooLarge, "line 2, column 4: the aliases add more values than the limit");
+  limits.aliased := 6; limits.aliasedBytes := 4; Within(YAML.Ok, "no error");               (* 1 and 2, two times *)
+  limits.aliasedBytes := 3; Within(YAML.TooLarge, "line 3, column 8: the aliases add more text than the limit aliasedBytes");
+  limits.aliasedBytes := 0; Within(YAML.TooLarge, "line 2, column 4: the aliases add more text than the limit aliasedBytes");
+  (* An alias to aliases adds all that they stand for, with the keys. An alias as a key adds its text. *)
+  YAML.Defaults(limits); data := Text.Encode("a: &a {kk: 'é'}\nb: &b [*a, *a]\nc: *b"); limits.aliasedBytes := 16; Within(YAML.Ok, "no error");
+  limits.aliasedBytes := 15; Within(YAML.TooLarge, "line 3, column 4: the aliases add more text than the limit aliasedBytes");
+  data := Text.Encode("- &k kk\n- *k : 1"); limits.aliasedBytes := 2; Within(YAML.Ok, "no error");
+  limits.aliasedBytes := 1; Within(YAML.TooLarge, "line 2, column 3: the aliases add more text than the limit aliasedBytes"); limits.aliasedBytes := 0;
+  data := Text.Encode("[[]]"); limits.depth := 1; Within(YAML.Ok, "no error"); limits.depth := 0;
+  Within(YAML.TooLarge, "line 1, column 2: this is nested deeper than the limit");
+  data := none; limits.bytes := 0; limits.entries := 0; Within(YAML.Ok, "no error");
+  FOR n := 0 TO 9 DO
+    YAML.Defaults(wrong);
+    CASE n OF
+      0: wrong.bytes := -1 | 1: wrong.bytes := YAML.MaxBytes + 1 | 2: wrong.depth := -1 | 3: wrong.depth := YAML.MaxDepth + 1
+    | 4: wrong.entries := -1 | 5: wrong.entries := YAML.MaxEntries + 1 | 6: wrong.aliased := -1 | 7: wrong.aliased := YAML.MaxEntries + 1
+    | 8: wrong.aliasedBytes := -1 | 9: wrong.aliasedBytes := YAML.MaxBytes + 1
+    END;
+    ASSERT(YAML.ParseBytesWithin(none, wrong, doc, err) = YAML.InvalidRange);
+    ASSERT(YAML.Explain(err) = "the limits are outside their range")
+  END
+END Limits;
+
+(* ---- Time ----
+
+   No test here has a number of seconds: a fast computer would hide a fault, and a slow one would seem to have it. Two times
+   from the same run are compared. Both are about as long if all is well, so other programs make both longer, and a wrong one is tried again. *)
+
+(* Millionths of a second since the start. *)
+PROCEDURE Now(): INTEGER;
+VAR spent: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, started, spent))
+RETURN Time.InNanoseconds(spent) DIV 1000
+END Now;
+
+(* One kind of input that was made to be expensive, a small thing n times: how long it takes to read it. *)
+PROCEDURE Reading(kind, n: INTEGER): INTEGER;
+VAR s, part, all: STRING; doc: YAML.Value; err: YAML.Error; limits: YAML.Limits; i, before, status: INTEGER; many: BOOLEAN;
+BEGIN
+  YAML.Defaults(limits); many := FALSE;
+  IF kind = 0 THEN FOR i := 1 TO n DO part := part + ("k" + Text.FromInt(i) + ": 1\n"); IF (i MOD 50 = 0) OR (i = n) THEN s := s + part; part := "" END END; many := TRUE
+  ELSIF kind = 1 THEN part := "- a\n"; many := TRUE
+  ELSIF kind < 10 THEN                                                       (* Deep nesting. *)
+    limits.depth := YAML.MaxDepth;
+    CASE kind OF 2: part := "[" | 3: part := "{a: " | 4: part := "- " | 5: part := "? " | 6: part := "[a: " | 7: part := "{? " | 8: part := "[? " | 9: part := "[&a " END
+  ELSE
+    limits.entries := 300000; limits.aliased := 300000;
+    CASE (kind - 10) MOD 18 OF
+      0: part := "\n" | 1: part := " " | 2: part := "\t" | 3: part := "# c\n" | 4: part := "a " | 5: part := "a\n" | 6: part := "a: " | 7: part := ":"
+    | 8: part := "&a " | 9: part := "!" | 10: part := "...\n" | 11: part := "---\n" | 12: part := " \n" | 13: part := "'" | 14: part := "%a\n" | 15: part := "a #" | 16: part := "- a\n" | 17: part := "a,"
+    END;
+    CASE (kind - 10) DIV 18 OF 0: s := "" | 1: s := "\"" | 2: s := "|\n" | 3: s := "- " | 4: s := "[" | 5: s := "a: >\n " END
+  END;
+  IF kind > 0 THEN ASSERT(Text.Repeat(part, n, all)); s := s + all END;
+  before := Now(); status := YAML.ParseWithin(s, limits, doc, err); before := Now() - before;
+  IF many THEN ASSERT((status = YAML.Ok) & (YAML.Count(doc) = n)) END;
+  IF (kind >= 2) & (kind < 10) & (n > YAML.MaxDepth) THEN ASSERT((status = YAML.TooLarge) & Text.EndsWith(YAML.Explain(err), "this is nested deeper than the limit")) END
+RETURN before
+END Reading;
+
+(* Two times to be compared go to the console, so that a run on another computer shows how far they are from the limit. *)
+PROCEDURE Print(what: STRING; n, whole, pieces: INTEGER);
+BEGIN
+  ASSERT(Console.ErrorLine(what + ", " + Text.FromInt(n) + ": " + Text.FromInt(whole) + " against " + Text.FromInt(pieces) + ", " + Text.FromInt(100 * whole DIV (pieces + 1)) + " %") = 0)
+END Print;
+
+(* Is as much input as fast in one piece as in pieces of 100? Then the time grows with the size alone. For a square one piece would take 80
+   times as long as 80 of them, so 4 times is wrong. The shortest of up to five times counts on each side, for another program can only make
+   them longer. The larger size decides, so there it stops earlier only at half the limit. worst is the highest share so far, in hundredths. *)
+PROCEDURE InProportion(kind, n: INTEGER; VAR worst: INTEGER): BOOLEAN;
+VAR i, tries, sum, pieces, whole: INTEGER; good, sure: BOOLEAN;
+BEGIN
+  tries := 0; good := FALSE; sure := FALSE; pieces := Longest; whole := Longest;
+  WHILE ~sure & (tries < 5) DO
+    sum := 0; FOR i := 1 TO n DIV 100 DO INC(sum, Reading(kind, 100)) END; pieces := Math.Min(pieces, sum); whole := Math.Min(whole, Reading(kind, n));
+    good := whole <= 4 * pieces + 1000; sure := good & ((n < 8000) OR (whole <= 2 * pieces + 500)); INC(tries); IF ~good THEN Print("kind " + Text.FromInt(kind), n, whole, pieces) END
+  END;
+  worst := Math.Max(worst, 100 * whole DIV (pieces + 250))
+RETURN good
+END InProportion;
+
+(* Files made to be expensive. The small sizes come first, so a fault shows before it takes long. *)
+PROCEDURE Hostile;
+VAR s, part, few: STRING; doc: YAML.Value; err: YAML.Error; limits: YAML.Limits; i, n, once, often, tries, worst: INTEGER;
+
+  PROCEDURE Read(aliases: INTEGER): INTEGER;
+  VAR before: INTEGER;
+  BEGIN
+    ASSERT(Text.Repeat("- *a\n", aliases, few)); before := Now(); ASSERT(YAML.ParseWithin(s + few, limits, doc, err) = YAML.Ok); before := Now() - before;
+    ASSERT((YAML.GetText(doc, "b[" + Text.FromInt(aliases - 1) + "]", few) = YAML.Ok) & (LEN(few) = 1000000))
+  RETURN before
+  END Read;
+
+BEGIN
+  FOR n := 0 TO 1 DO
+    worst := 0; FOR i := 0 TO 117 DO ASSERT(InProportion(i, 1600 + 6400 * n, worst)) END;
+    ASSERT(Console.ErrorLine("expensive input, " + Text.FromInt(1600 + 6400 * n) + ": at most " + Text.FromInt(worst) + " %") = 0)
+  END;
+  (* A billion laughs: nine levels of nine. Who made all of them would never end. *)
+  s := "a0: &a0 [lol, lol, lol, lol, lol, lol, lol, lol, lol]\n";
+  FOR i := 1 TO 8 DO
+    part := ""; FOR n := 1 TO 9 DO part := part + ("*a" + Text.FromInt(i - 1) + ", ") END;
+    s := s + ("a" + Text.FromInt(i) + ": &a" + Text.FromInt(i) + " [" + part + "]\n")
+  END;
+  ASSERT(YAML.Parse(s, doc, err) = YAML.TooLarge); ASSERT(YAML.Explain(err) = "line 5, column 10: the aliases add more values than the limit");
+  YAML.Defaults(limits); limits.entries := 300000; limits.aliased := 300000;
+  ASSERT(YAML.ParseBytesWithin(Text.Encode(s), limits, doc, err) = YAML.TooLarge);
+  (* Fewer values, but each with a text: the bytes are refused before a copy is made. *)
+  ASSERT(Text.Repeat("lol", 100, part)); ASSERT(Text.Replace(s, "lol", part, part) & (YAML.ParseBytesWithin(Text.Encode(part), limits, doc, err) = YAML.TooLarge));
+  ASSERT(Text.EndsWith(YAML.Explain(err), "the aliases add more text than the limit aliasedBytes"));
+  (* A megabyte behind 9000 aliases. Who allows it gets it, and in the Value it costs its size only once: 1000 aliases take about as long as 10. *)
+  ASSERT(Text.Repeat("x", 1000000, part)); s := "a: &a " + part + "\nb:\n"; ASSERT(Text.Repeat("- *a\n", 9000, part));
+  ASSERT(YAML.Parse(s + part, doc, err) = YAML.TooLarge); ASSERT(YAML.Explain(err) = "line 4, column 3: the aliases add more text than the limit aliasedBytes");
+  limits.aliasedBytes := 1000000000; once := Longest; often := Longest; tries := 0;
+  REPEAT once := Math.Min(once, Read(10)); often := Math.Min(often, Read(1000)); INC(tries) UNTIL (often <= 5 * once) OR (tries = 10); Print("a megabyte behind aliases", 1000, often, once); ASSERT(often <= 5 * once);
+  (* Many tables that merge the same long list of empty maps add nothing, and count all the same. *)
+  YAML.Defaults(limits); limits.mergeKeys := TRUE; ASSERT(Text.Repeat("  - {}\n", 8000, s) & Text.Repeat("- <<: *l\n", 8000, part));
+  ASSERT(YAML.ParseBytesWithin(Text.Encode("- &l\n" + s + part), limits, doc, err) = YAML.TooLarge);
+  ASSERT(Text.Contains(YAML.Explain(err), "the aliases add more values than the limit"))
+END Hostile;
+
+(* ---- Writing ---- *)
+
+PROCEDURE Texts;
+VAR b: YAML.Builder; doc, alone: YAML.Value; err: YAML.Error; s, text, got: STRING; i, k: INTEGER;
+
+  PROCEDURE Sample(i: INTEGER): STRING;
+  VAR s: STRING;
+  BEGIN
+    CASE i OF
+      0: s := "" | 1: s := "no" | 2: s := "1.0" | 3: s := "- x" | 4: s := "a: b" | 5: s := " a" | 6: s := "a " | 7: s := "\n" | 8: s := "a\n" | 9: s := "a\nb"
+    | 10: s := "a\n\n" | 11: s := "\na" | 12: s := " a\nb\n" | 13: s := "a\n b\n\n\nc" | 14: s := "a\n \nb" | 15: s := "a\r\nb" | 16: s := "\t" | 17: s := "a\tb"
+    | 18: s := "\u{0}\u{7}\u{1b}\u{7f}\u{85}\u{a0}\u{200e}\u{200f}\u{2028}\u{2029}\u{feff}\u{fffe}\u{ffff}\u{10ffff}" | 19: s := "\"" | 20: s := "'" | 21: s := "\\" | 22: s := "\\n"
+    | 23: s := "#" | 24: s := "a #b" | 25: s := "a#b" | 26: s := "---" | 27: s := "..." | 28: s := "a\n---\nb" | 29: s := "# c\n# d\n" | 30: s := "<<" | 31: s := "="
+    | 32: s := "~" | 33: s := "Null" | 34: s := "0x1F" | 35: s := "012" | 36: s := "12:30" | 37: s := "2026-12-26" | 38: s := "1_000" | 39: s := ".inf"
+    | 40: s := "&a" | 41: s := "*a" | 42: s := "!!str x" | 43: s := "|" | 44: s := ">" | 45: s := "%a" | 46: s := "@a" | 47: s := "`a`" | 48: s := "[a]" | 49: s := "{a}"
+    | 50: s := "a, b" | 51: s := "?" | 52: s := "? a" | 53: s := "-" | 54: s := ":" | 55: s := "a:" | 56: s := "http://x.y/z?q=1#f" | 57: s := "https://example.com/a" | 58: s := "Y"
+    | 59: s := "Zürich ist schön" | 60: s := "\u{1f41f}" | 61: s := "漢字\nかな\n" | 62: s := "a\n\tb\n" | 63: s := "\ta\nb" | 64: s := "a \nb  \n" | 65: s := "a\n\u{85}b" | 66: s := "yes\nno"
+    | 67: s := "\u{202e}a" | 68: s := "/usr/bin" | 69: s := "a\n#b" | 70: s := "a\nb: c\n- d\n" | 71: ASSERT(Text.Repeat("long ", 500, s)) | 72: ASSERT(Text.Repeat("\"", 1000, s))
+    | 73: s := "a\n\n\n" | 74: s := "a\n  " | 75: s := "TRUE" | 76: s := "a  b" | 77: s := "\u{3000}a" | 78: s := "1e3" | 79: s := "+" | 80: s := "a\u{a0}"
+    END
+  RETURN s
+  END Sample;
+
+BEGIN
+  YAML.BeginMap(b);
+  FOR i := 0 TO 80 DO YAML.PutText(b, Sample(i), Sample(i)) END;
+  YAML.AddKey(b, "list"); YAML.BeginArray(b); FOR i := 0 TO 80 DO YAML.AddText(b, Sample(i)) END; YAML.EndArray(b);
+  YAML.AddKey(b, "deep"); YAML.BeginArray(b);
+  FOR i := 0 TO 80 DO YAML.BeginArray(b); YAML.BeginMap(b); YAML.PutText(b, Sample(i), Sample(i)); YAML.EndMap(b); YAML.EndArray(b) END;
+  YAML.EndArray(b); YAML.EndMap(b);
+  ASSERT(YAML.Finish(b, text, err) = YAML.Ok);
+  Good(text, doc);
+  FOR i := 0 TO 80 DO
+    s := Sample(i);
+    ASSERT((YAML.GetText(doc, YAML.Quote(s), got) = YAML.Ok) & (got = s));
+    ASSERT((YAML.GetText(doc, "list[" + Text.FromInt(i) + "]", got) = YAML.Ok) & (got = s));
+    ASSERT((YAML.GetText(doc, "deep[" + Text.FromInt(i) + "][0]." + YAML.Quote(s), got) = YAML.Ok) & (got = s));
+    (* Alone at the top, and with another document behind it. *)
+    YAML.AddText(b, s); ASSERT(YAML.Finish(b, text, err) = YAML.Ok);
+    ASSERT((YAML.Parse(text, alone, err) = YAML.Ok) & (YAML.GetText(alone, "", got) = YAML.Ok) & (got = s));
+    ASSERT(YAML.ParseAll(text + "---\n" + text, alone, err) = YAML.Ok);
+    FOR k := 0 TO 1 DO ASSERT((YAML.GetText(alone, "[" + Text.FromInt(k) + "]", got) = YAML.Ok) & (got = s)) END
+  END
+END Texts;
+
+PROCEDURE Written;
+VAR b: YAML.Builder; text: STRING; doc: YAML.Value; err: YAML.Error; x: REAL; i: INTEGER;
+
+  PROCEDURE Is(want: STRING);
+  BEGIN
+    ASSERT(YAML.Finish(b, text, err) = YAML.Ok); IF text # want THEN Complain(want, text) END;
+    ASSERT(text = want)
+  END Is;
+
+  PROCEDURE Refused(status: INTEGER);
+  BEGIN text := "kept"; ASSERT((YAML.Finish(b, text, err) = status) & (text = "kept")); YAML.AddNull(b); Is("null\n")
+  END Refused;
+
+  PROCEDURE Real(x: REAL; want: STRING);
+  VAR y: REAL;
+  BEGIN
+    YAML.AddReal(b, x); Is(want + "\n"); Good(text, doc);
+    ASSERT((YAML.Kind(doc) = YAML.Float) & (YAML.GetReal(doc, "", y) = YAML.Ok) & ((y = x) OR (x # x) & (y # y)))
+  END Real;
+
+BEGIN
+  (* Marks for the direction of writing are never seen, so they are escaped. *)
+  YAML.AddText(b, "a\u{200e}b\u{200f}c"); Is("\"a\\u200eb\\u200fc\"\n");
+  YAML.BeginMap(b);
+    YAML.PutInt(b, "id", -12); YAML.PutBool(b, "on", TRUE); YAML.PutNull(b, "none"); YAML.PutReal(b, "x", 2.5);
+    YAML.PutText(b, "note", "one\ntwo\n"); YAML.PutText(b, "bare", "one\n\n  two");
+    YAML.AddKey(b, "list"); YAML.BeginArray(b);
+      YAML.AddInt(b, 1); YAML.BeginArray(b); YAML.AddBool(b, FALSE); YAML.BeginMap(b); YAML.EndMap(b); YAML.EndArray(b);
+      YAML.BeginMap(b); YAML.PutText(b, "a", "x\n\n"); YAML.AddKey(b, "b"); YAML.BeginMap(b); YAML.PutInt(b, "c", 1); YAML.EndMap(b); YAML.EndMap(b);
+      YAML.BeginArray(b); YAML.EndArray(b);
+    YAML.EndArray(b);
+    YAML.AddKey(b, "empty"); YAML.BeginArray(b); YAML.EndArray(b);
+  YAML.EndMap(b);
+  Is("id: -12\n\"on\": true\nnone: null\nx: 2.5\nnote: |\n  one\n  two\nbare: |-\n  one\n\n    two\nlist:\n  - 1\n  - - false\n    - {}\n  - a: |+\n      x\n\n    b:\n      c: 1\n  - []\nempty: []\n");
+  Good(text, doc);
+  ASSERT(Shown(doc) = "{id: -12, on: true, none: null, x: 2.5, note: 'one/ntwo/n', bare: 'one/n/n  two', list: [1, [false, {}], {a: 'x/n/n', b: {c: 1}}, []], empty: []}");
+  YAML.BeginArray(b); YAML.EndArray(b); Is("[]\n"); YAML.BeginMap(b); YAML.EndMap(b); Is("{}\n"); YAML.AddText(b, "a\nb"); Is("|-\n  a\n  b\n");
+  YAML.AddText(b, "\u{7f}\u{85}\u{feff}\t\r"); Is("\"\\u007f\\u0085\\ufeff\\t\\r\"\n");
+  Real(1.0, "1.0"); Real(-0.0, "-0.0"); Real(1.0E20, "1.0e+20"); Real(1.0E300, "1.0e+300"); Real(5.0E-324, "5.0e-324"); Real(1.5E-7, "1.5e-7");
+  x := 1.0E308; Real(x * 10.0, ".inf"); Real(-x * 10.0, "-.inf"); Real(x * 10.0 - x * 10.0, ".nan");
+  ASSERT(Text.Repeat("k", 1001, text)); YAML.BeginMap(b); YAML.PutInt(b, text, 1); YAML.EndMap(b); ASSERT(YAML.Finish(b, text, err) = YAML.Ok);
+  ASSERT(Text.StartsWith(text, "? \"kkk") & Text.EndsWith(text, "k\"\n: 1\n"));
+
+  (* Calls that do not fit together. *)
+  Refused(YAML.InvalidState);
+  YAML.BeginArray(b); Refused(YAML.InvalidState); YAML.BeginArray(b); YAML.EndMap(b); Refused(YAML.InvalidState);
+  YAML.EndArray(b); Refused(YAML.InvalidState); YAML.AddInt(b, 1); YAML.AddInt(b, 2); Refused(YAML.InvalidState);
+  YAML.BeginMap(b); YAML.AddInt(b, 1); YAML.EndMap(b); Refused(YAML.InvalidState); YAML.BeginMap(b); YAML.AddKey(b, "a"); YAML.EndMap(b); Refused(YAML.InvalidState);
+  YAML.BeginMap(b); YAML.AddKey(b, "a"); YAML.AddKey(b, "b"); YAML.AddInt(b, 1); YAML.EndMap(b); Refused(YAML.InvalidState);
+  YAML.AddKey(b, "a"); Refused(YAML.InvalidState); YAML.BeginArray(b); YAML.PutInt(b, "a", 1); YAML.EndArray(b); Refused(YAML.InvalidState);
+  YAML.BeginMap(b); YAML.PutInt(b, "a", 1); YAML.PutInt(b, "a", 2); YAML.EndMap(b); Refused(YAML.Duplicate);
+  YAML.BeginArray(b); YAML.Reset(b); YAML.AddNull(b); Is("null\n");
+  FOR i := 1 TO YAML.MaxDepth DO YAML.BeginArray(b) END; FOR i := 1 TO YAML.MaxDepth DO YAML.EndArray(b) END; ASSERT(YAML.Finish(b, text, err) = YAML.Ok);
+  FOR i := -1 TO YAML.MaxDepth DO YAML.BeginArray(b) END; FOR i := -1 TO YAML.MaxDepth DO YAML.EndArray(b) END; Refused(YAML.TooLarge)
+END Written;
+
+(* Which call was wrong, and in which map or array. *)
+PROCEDURE Mistakes;
+VAR b, other: YAML.Builder; doc: YAML.Value; err: YAML.Error; text, want: STRING; limit, i, last: INTEGER;
+    before, good, late, tries: INTEGER; limits: YAML.Limits;
+
+  PROCEDURE Is(status: INTEGER; sentence: STRING);
+  BEGIN
+    text := "kept"; ASSERT(YAML.Finish(b, text, err) = status); ASSERT((err.code = status) & (text = "kept") & (err.line = 0) & (err.offset = -1));
+    IF YAML.Explain(err) # sentence THEN Complain(sentence, YAML.Explain(err)) END;
+    ASSERT(sentence = YAML.Explain(err))
+  END Is;
+
+  PROCEDURE Every(VAR b: YAML.Builder);
+  BEGIN
+    YAML.BeginMap(b); YAML.PutText(b, "a", "\u{e9}\nb"); YAML.PutInt(b, "b", 1); YAML.PutReal(b, "c", 1.5); YAML.PutBool(b, "d", TRUE); YAML.PutNull(b, "e");
+    YAML.PutNumber(b, "f", "0x1F"); YAML.PutValue(b, "g", doc); YAML.AddKey(b, "h"); YAML.BeginArray(b); YAML.AddText(b, "x"); YAML.AddInt(b, 1); YAML.AddReal(b, 1.5);
+    YAML.AddBool(b, TRUE); YAML.AddNull(b); YAML.AddNumber(b, "1"); YAML.AddValue(b, doc); YAML.EndArray(b); YAML.EndMap(b)
+  END Every;
+
+BEGIN
+  Good("[1, {i: 2}]", doc);
+  Is(YAML.InvalidState, "call 1: nothing was added");
+  YAML.BeginMap(b); YAML.AddInt(b, 1); YAML.PutInt(b, "a", 1); Is(YAML.InvalidState, "call 2: a value in a map needs a key before it");
+  YAML.AddInt(b, 1); YAML.AddInt(b, 1); Is(YAML.InvalidState, "call 2: the document is already complete"); YAML.AddInt(b, 1); YAML.AddKey(b, "a"); Is(YAML.InvalidState, "call 2: the document is already complete");
+  YAML.BeginMap(b); YAML.AddKey(b, "a"); YAML.AddKey(b, "b"); Is(YAML.InvalidState, "call 3: the key before this has no value");
+  YAML.BeginMap(b); YAML.AddKey(b, "a"); YAML.EndMap(b); Is(YAML.InvalidState, "call 3: the key before this has no value"); YAML.BeginMap(b); YAML.AddKey(b, "a"); Is(YAML.InvalidState, "call 3: the key before this has no value");
+  YAML.EndMap(b); Is(YAML.InvalidState, "call 1: there is no map to end here"); YAML.BeginMap(b); YAML.EndArray(b); Is(YAML.InvalidState, "call 2: there is no array to end here");
+  YAML.BeginMap(b); YAML.AddKey(b, "a b"); YAML.BeginArray(b); YAML.AddNull(b); YAML.BeginMap(b); YAML.AddKey(b, "c"); YAML.BeginArray(b); YAML.PutInt(b, "d", 1);
+  Is(YAML.InvalidState, "call 8, in \"a b\"[1].c: a key belongs only in a map"); YAML.AddKey(b, "d"); Is(YAML.InvalidState, "call 1: a key belongs only in a map");
+  YAML.BeginMap(b); YAML.AddKey(b, "a"); YAML.BeginArray(b); YAML.EndArray(b); Is(YAML.InvalidState, "call 5: a map or an array is not ended");
+  YAML.BeginMap(b); YAML.AddKey(b, "a"); YAML.BeginArray(b); YAML.AddNumber(b, "one"); Is(YAML.Syntax, "call 4, in a: this is not a number as YAML writes it");
+  YAML.BeginArray(b); ASSERT(YAML.Remove(doc, "") = YAML.Ok); YAML.AddValue(b, doc); Is(YAML.InvalidState, "call 2: nothing was read into this value"); ASSERT((YAML.SaveFile("none.yaml", doc, err) = YAML.InvalidState) & (YAML.Explain(err) = "none.yaml: nothing was read into this value"));
+  YAML.BeginMap(b); YAML.AddKey(b, "a"); YAML.BeginMap(b); YAML.PutInt(b, "b", 1); YAML.PutInt(b, "b", 2); YAML.EndMap(b); YAML.EndMap(b); Is(YAML.Duplicate, "the key a.b is there twice"); ASSERT((err.key = "a.b") & (err.firstLine = 0));
+  (* A limit: exactly that many bytes, with the last line end, and the first call beyond them. *)
+  Good("[1, {i: 2}]", doc); Every(b); ASSERT(YAML.Finish(b, want, err) = YAML.Ok); last := 0; Good(want, doc); Good("[1, {i: 2}]", doc);
+  FOR limit := 0 TO LEN(Text.Encode(want)) + 1 DO
+    YAML.Limit(b, limit); Every(b); text := "kept"; i := YAML.Finish(b, text, err);
+    IF limit >= LEN(Text.Encode(want)) THEN ASSERT((i = YAML.Ok) & (text = want))
+    ELSE
+      ASSERT((i = YAML.TooLarge) & (text = "kept")); ASSERT((err.call >= last) & (err.call <= 19)); last := err.call;
+      ASSERT(Text.EndsWith(YAML.Explain(err), ": the document is longer than the limit of its Builder"))
+    END
+  END;
+  ASSERT(last = 17);
+  (* A long text behind many aliases is short to read and long to write. The limit holds inside AddValue, as the sentence shows. *)
+  ASSERT(Text.Repeat("x", 1000, text)); want := "a: &a " + text + "\nb:\n"; ASSERT(Text.Repeat("- *a\n", 100, text));
+  YAML.Defaults(limits); ASSERT(YAML.ParseWithin(want + text, limits, doc, err) = YAML.Ok);
+  YAML.Limit(b, 5000); YAML.BeginArray(b); YAML.AddValue(b, doc); YAML.EndArray(b); Is(YAML.TooLarge, "call 2, in [0].b: the document is longer than the limit of its Builder");
+  (* No text is looked through after a mistake: 100 calls do not take as long as 4 before it. With a fault they take some 30 times as long as one. *)
+  ASSERT(Text.Repeat("- x\n", 25000, want)); good := Longest; late := Longest; tries := 0;
+  REPEAT
+    YAML.Reset(b); YAML.Limit(b, 1000000); YAML.BeginArray(b); before := Now(); YAML.AddText(b, want); good := Math.Min(good, Now() - before);
+    YAML.EndMap(b); before := Now(); FOR i := 1 TO 50 DO YAML.AddText(b, want); YAML.PutText(b, want, want) END; late := Math.Min(late, Now() - before);
+    Is(YAML.InvalidState, "call 3: there is no map to end here"); INC(tries)
+  UNTIL (late <= 4 * good) OR (tries = 10);
+  Print("calls after a mistake", 100, late, good); ASSERT(late <= 4 * good);
+  YAML.Limit(b, 3); YAML.Reset(b); YAML.AddInt(b, 10); ASSERT(YAML.Finish(b, text, err) = YAML.Ok); YAML.AddInt(b, 100); ASSERT(YAML.Finish(b, text, err) = YAML.TooLarge);   (* it stays *)
+  YAML.Limit(b, 4); YAML.AddInt(b, 100); other := b; ASSERT(YAML.Finish(b, text, err) = YAML.Ok); YAML.Limit(other, 3); ASSERT(YAML.Finish(other, text, err) = YAML.TooLarge)
+END Mistakes;
+
+PROCEDURE Save(path, text: STRING);
+VAR report: Files.Report;
+BEGIN ASSERT(Files.WriteText(path, text, report) = IO.Ok)
+END Save;
+
+PROCEDURE FromFiles;
+VAR doc: YAML.Value; err: YAML.Error; limits: YAML.Limits; port, why: INTEGER;
+BEGIN
+  Save("good.yaml", "port: 9000\n"); Save("bad.yaml", "port: 9000\nport: 9001\n"); Save("two.yaml", "a: 1\n---\nb: 2\n");
+  ASSERT(YAML.LoadFile("good.yaml", doc, err) = YAML.Ok);
+  ASSERT((YAML.GetInt(doc, "port", port) = YAML.Ok) & (port = 9000));
+  ASSERT(YAML.LoadFile("bad.yaml", doc, err) = YAML.Duplicate);
+  ASSERT(YAML.Explain(err) = "bad.yaml, line 2, column 1: the key port is already defined on line 1");
+  ASSERT((err.key = "port") & (err.firstLine = 1) & (err.firstColumn = 1) & (err.offset = 11));
+  ASSERT(YAML.LoadFile("no\n.yaml", doc, err) = YAML.FileMissing);
+  ASSERT(YAML.Explain(err) = "no?.yaml: the file does not exist");
+  ASSERT(YAML.LoadFile(".", doc, err) = YAML.CannotRead);
+  ASSERT(YAML.Explain(err) = ".: this is a directory, not a file");
+  ASSERT(YAML.LoadFile("a\0b", doc, err) = YAML.CannotRead);
+  ASSERT(YAML.Explain(err) = "a?b: this is not a valid file name");
+  YAML.Defaults(limits); limits.bytes := 11;
+  ASSERT(YAML.LoadFileWithin("good.yaml", limits, doc, err) = YAML.Ok); limits.bytes := 10;
+  ASSERT(YAML.LoadFileWithin("good.yaml", limits, doc, err) = YAML.TooLarge);
+  ASSERT(YAML.Explain(err) = "good.yaml: the input is larger than the limit");
+  ASSERT((YAML.GetInt(doc, "port", port) = YAML.Ok) & (port = 9000));
+  ASSERT(YAML.LoadFile("two.yaml", doc, err) = YAML.ManyDocuments); ASSERT(YAML.LoadAll("two.yaml", doc, err) = YAML.Ok);
+  ASSERT(Shown(doc) = "[{a: 1}, {b: 2}]"); ASSERT(YAML.LoadAllWithin("two.yaml", limits, doc, err) = YAML.TooLarge);
+  ASSERT(Files.Remove("good.yaml", why) = IO.Ok); ASSERT(Files.Remove("bad.yaml", why) = IO.Ok); ASSERT(Files.Remove("two.yaml", why) = IO.Ok)
+END FromFiles;
+
+(* The sentence of ExplainPath for what a call gave. *)
+PROCEDURE Told(source, path: STRING): STRING;
+VAR doc: YAML.Value; err: YAML.Error; n: INTEGER;
+BEGIN ASSERT(YAML.Parse(source, doc, err) = YAML.Ok)
+RETURN YAML.ExplainPath(doc, path, YAML.GetInt(doc, path, n))
+END Told;
+
+PROCEDURE Discreet(doc: YAML.Value; path: STRING; status: INTEGER);
+VAR s: STRING;
+BEGIN s := YAML.ExplainPath(doc, path, status); ASSERT((s # "") & ~Text.Contains(s, "pass") & ~Text.Contains(s, "word") & ~Text.Contains(s, "2A") & ~Text.Contains(s, "42"))
+END Discreet;
+
+PROCEDURE Advice;
+CONST Type = ", which is not the type that is wanted here"; Space = "; is a space missing after a colon in it?";
+VAR doc, item, none: YAML.Value; err: YAML.Error; i: INTEGER; long: STRING;
+BEGIN
+  ASSERT(Told("server:\n  port:80\n", "server.port") = "line 1, column 1: server is a string, not a map" + Space);
+  ASSERT(Told("a: 1\nserver: localhost\n", "server.port") = "line 2, column 1: server is a string, not a map");                       (* no colon *)
+  ASSERT(Told("a: 'b: c'", "a.b") = "line 1, column 1: a is a string, not a map"); ASSERT(Told("a: 'b:'", "a.b") = "line 1, column 1: a is a string, not a map");   (* a blank, and nothing *)
+  ASSERT(Told("a: b:c", "a[0]") = "line 1, column 1: a is a string, not an array");                                                   (* no map was wanted *)
+  ASSERT(Told("a: 12\n", "a.b") = "line 1, column 1: a is an integer, not a map"); ASSERT(Told("a: [1]", "a.b") = "line 1, column 1: a is an array, not a map");
+  ASSERT(Told("server:\n  port: '80'\n", "server.port") = "line 2, column 3: server.port is a string" + Type);
+  ASSERT(Told("a: {b.c: [x, 80:1]}", "a.'b.c'[1]") = "line 1, column 14: a.\"b.c\"[1] is a string" + Type);
+  ASSERT(Told("text", "") = "line 1, column 1: the document is a string" + Type); ASSERT(Told("port:80", "port") = "line 1, column 1: the document is a string, not a map" + Space);
+  ASSERT(Told("a: 1", "b.c") = "b.c: there is no such value"); ASSERT(Told("a:", "a.b") = "a.b: there is no such value"); ASSERT(Told("a: 1", "a") = "a: no error");
+  ASSERT(Told("a: 99999999999999999999", "a") = "a: the number is out of range");
+  ASSERT(Told("a: 1", "a..b") = "a..b: the path is not written correctly"); ASSERT(Told("a: 1", "a\nb") = "a?b: the path is not written correctly");
+  ASSERT(YAML.ExplainPath(none, "a", YAML.Get(none, "a", item)) = "a: nothing was read into this value"); ASSERT(YAML.ExplainPath(none, "", YAML.WrongType) = "the value has another type");
+  (* Made by a program, so without a line. A part of a document has its whole path. *)
+  ASSERT(YAML.SetText(doc, "a.b", "c:d") = YAML.Ok); ASSERT(YAML.ExplainPath(doc, "a.b", YAML.GetInt(doc, "a.b", i)) = "a.b is a string" + Type);
+  ASSERT(YAML.ExplainPath(doc, "a.b.c", YAML.SetInt(doc, "a.b.c", 1)) = "a.b is a string, not a map" + Space);
+  ASSERT((YAML.Parse("- {n: x}", doc, err) = YAML.Ok) & (YAML.Get(doc, "[0]", item) = YAML.Ok)); ASSERT(YAML.ExplainPath(item, "n", YAML.GetInt(item, "n", i)) = "line 1, column 4: [0].n is a string" + Type);
+  (* No status and no path stops it, and no sentence is longer than a message should be or has a part of a value. *)
+  FOR i := 1 TO 400 DO long := long + "k" END; ASSERT(LEN(YAML.ExplainPath(doc, long, YAML.Missing)) < 240);
+  ASSERT(YAML.Parse("{a: 'pass:word', b: [pass, 'x pass:word'], c: 0x2A}", doc, err) = YAML.Ok);
+  FOR i := -1 TO YAML.CannotWrite + 1 DO
+    Discreet(doc, "a", i); Discreet(doc, "a.b", i); Discreet(doc, "a[0]", i); Discreet(doc, "b[1].x", i); Discreet(doc, "b", i); Discreet(doc, "b[1]", i); Discreet(doc, "c.d", i); Discreet(doc, "", i); Discreet(doc, "[", i)
+  END
+END Advice;
+
+PROCEDURE Names;
+VAR i: INTEGER;
+BEGIN
+  FOR i := YAML.Ok TO YAML.InvalidState DO ASSERT(YAML.Describe(i) # YAML.Describe(-1)) END; ASSERT(YAML.Describe(YAML.CannotWrite) # YAML.Describe(-1));
+  FOR i := YAML.Map TO YAML.Null DO ASSERT(YAML.KindName(i) # YAML.KindName(YAML.None)) END
+END Names;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Time.System(clock); Time.Now(clock, started);
+  Examples; Messages; Refusals; Clashes; Kinds; Paths; MergeKeys; Allowed; LongKeys; Secrets; EveryByte; Limits; Written; Mistakes; Texts; Hostile; FromFiles; Names; Advice
+RETURN 0
+END main;
+END Main.

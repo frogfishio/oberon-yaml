@@ -1,0 +1,499 @@
+MODULE YAML;
+(* Texts in every style, what the core schema makes of them, anchors and tags. *)
+IMPORT SYSTEM, Math, Numbers := Text.Real, Parsing := Text.Parse, UTF8 := Text.UTF8;
+
+CONST
+  (* Tags. The others are the kinds. *)
+  NoTag = 0; Forced = 8;                       (* Forced is ! alone: what it would be in quotes. *)
+
+  Infinity = 9218868437227405312; NegativeInfinity = -4503599627370496;
+  NotANumber = 9221120237041090560; NegativeZero = -9223372036854775807 - 1;
+
+  CoreTags = "tag:yaml.org,2002:";
+
+TYPE
+  (* The anchor and the tag before a value. [96] *)
+  Props = RECORD
+    tag, tagAt, anchorAt: INTEGER;
+    anchor: Chunk                              (* NIL for none. *)
+  END;
+
+(* ---- The core schema, 10.3.2 ---- *)
+
+PROCEDURE SkipDigits(s: BYTES; base: INTEGER; VAR i: INTEGER): BOOLEAN;
+VAR from: INTEGER;
+BEGIN from := i; WHILE (i < LEN(s)) & (DigitOf(s[i], base) >= 0) DO INC(i) END
+RETURN i > from
+END SkipDigits;
+
+PROCEDURE ByteAt(s: BYTES; i: INTEGER): INTEGER;
+VAR b: INTEGER;
+BEGIN b := -1; IF i < LEN(s) THEN b := s[i] END
+RETURN b
+END ByteAt;
+
+PROCEDURE SkipSign(s: BYTES; VAR i: INTEGER);
+BEGIN IF (ByteAt(s, i) = ORD("-")) OR (ByteAt(s, i) = ORD("+")) THEN INC(i) END
+END SkipSign;
+
+(* [-+]? [0-9]+ *)
+PROCEDURE IsDecimal(s: BYTES): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; SkipSign(s, i)
+RETURN SkipDigits(s, 10, i) & (i = LEN(s))
+END IsDecimal;
+
+(* 0o [0-7]+ or 0x [0-9a-fA-F]+ *)
+PROCEDURE IsBased(s: BYTES; letter: CHAR; base: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 2
+RETURN (ByteAt(s, 0) = ORD("0")) & (ByteAt(s, 1) = ORD(letter)) & SkipDigits(s, base, i) & (i = LEN(s))
+END IsBased;
+
+(* [-+]? ( \. [0-9]+ | [0-9]+ ( \. [0-9]* )? ) ( [eE] [-+]? [0-9]+ )? *)
+PROCEDURE IsFloat(s: BYTES): BOOLEAN;
+VAR i: INTEGER; ok, some: BOOLEAN;
+BEGIN
+  i := 0; SkipSign(s, i); ok := SkipDigits(s, 10, i);
+  IF ByteAt(s, i) = ORD(".") THEN INC(i); some := SkipDigits(s, 10, i); ok := ok OR some END;
+  IF ok & ((ByteAt(s, i) = ORD("e")) OR (ByteAt(s, i) = ORD("E"))) THEN
+    INC(i); SkipSign(s, i); ok := SkipDigits(s, 10, i)
+  END
+RETURN ok & (i = LEN(s))
+END IsFloat;
+
+(* It counts down, as the lowest integer has no positive counterpart. *)
+PROCEDURE IntegerOf(s: BYTES; base: INTEGER; VAR value: INTEGER): BOOLEAN;
+VAR i, sum: INTEGER; fits, negative: BOOLEAN;
+BEGIN
+  i := 0; sum := 0; fits := TRUE; negative := s[0] = ORD("-");
+  IF base = 10 THEN SkipSign(s, i) ELSE i := 2 END;
+  WHILE fits & (i < LEN(s)) DO
+    fits := Math.Multiply(sum, base, sum) & Math.Subtract(sum, DigitOf(s[i], base), sum); INC(i)
+  END;
+  IF fits & ~negative THEN fits := Math.Subtract(0, sum, sum) END;
+  IF fits THEN value := sum END
+RETURN fits
+END IntegerOf;
+
+(* The bits of a float. One that is too large is infinite, as in IEEE 754. *)
+PROCEDURE FloatOf(s: BYTES): INTEGER;
+VAR scan: Numbers.Scanner; x: REAL; i, at, status, bits: INTEGER; fed, negative: BOOLEAN;
+BEGIN
+  negative := s[0] = ORD("-");
+  Numbers.Start(scan, 0); fed := TRUE; i := 0;
+  WHILE i < LEN(s) DO
+    IF s[i] = ORD(".") THEN
+      (* .5 and 5. are floats here, but the scanner wants digits on both sides. *)
+      IF (i = 0) OR (DigitOf(s[i - 1], 10) < 0) THEN fed := Numbers.Feed(scan, ORD("0")) & fed END;
+      fed := Numbers.Feed(scan, ORD(".")) & fed;
+      IF DigitOf(ByteAt(s, i + 1), 10) < 0 THEN fed := Numbers.Feed(scan, ORD("0")) & fed END
+    ELSE fed := Numbers.Feed(scan, s[i]) & fed END;
+    INC(i)
+  END;
+  status := Numbers.Finish(scan, x, at);
+  IF status = Parsing.Overflow THEN bits := Infinity; IF negative THEN bits := NegativeInfinity END
+  ELSE ASSERT(fed & (status = Parsing.Ok)); bits := SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x)) END
+RETURN bits
+END FloatOf;
+
+(* The kind and value of a plain text. *)
+PROCEDURE Resolve(s: BYTES; VAR kind, number: INTEGER; VAR big: BOOLEAN);
+VAR sign: INTEGER; rest: BYTES; g: Gather;
+BEGIN
+  kind := String; number := 0; big := FALSE;
+  IF (LEN(s) = 0) OR Same(s, "~") OR Same(s, "null") OR Same(s, "Null") OR Same(s, "NULL") THEN kind := Null
+  ELSIF Same(s, "true") OR Same(s, "True") OR Same(s, "TRUE") THEN kind := Boolean; number := 1
+  ELSIF Same(s, "false") OR Same(s, "False") OR Same(s, "FALSE") THEN kind := Boolean
+  ELSIF IsDecimal(s) THEN kind := Integer; big := ~IntegerOf(s, 10, number)
+  ELSIF IsBased(s, "o", 8) THEN kind := Integer; big := ~IntegerOf(s, 8, number)
+  ELSIF IsBased(s, "x", 16) THEN kind := Integer; big := ~IntegerOf(s, 16, number)
+  ELSIF IsFloat(s) THEN kind := Float; number := FloatOf(s)
+  ELSIF Same(s, ".nan") OR Same(s, ".NaN") OR Same(s, ".NAN") THEN kind := Float; number := NotANumber
+  ELSIF LEN(s) <= 5 THEN   (* LIMITS.md#fixed-by-the-standard *)
+    sign := 0; SkipSign(s, sign); PutPart(g, s, sign, LEN(s)); rest := Gathered(g);
+    IF Same(rest, ".inf") OR Same(rest, ".Inf") OR Same(rest, ".INF") THEN
+      kind := Float; number := Infinity; IF s[0] = ORD("-") THEN number := NegativeInfinity END
+    END
+  END
+END Resolve;
+
+(* n is a scalar with that text, NIL for an empty one. plain: it has no quotes and is no block.
+   BytesOf(text) stands here three times and not once in a variable: that would live
+   while Register makes a node, and leave a gap in the heap for each text. With
+   64,000 of them it took 34 seconds in place of 4. *)
+PROCEDURE SetScalar(VAR p: Parser; n: Node; text: Chunk; plain: BOOLEAN; props: Props; at: INTEGER);
+VAR kind, number: INTEGER; big: BOOLEAN;
+BEGIN
+  IF text = NIL THEN text := NewText(p, at) END;
+  IF (p.status = Ok) & (text.count > p.limits.text) THEN Fail(p, TooLarge, LongText, at) END;
+  IF p.status = Ok THEN
+    n.text := text; n.plain := plain & (props.tag = NoTag); n.start := at;
+    kind := String; number := 0; big := FALSE; IF plain OR (props.tag # NoTag) THEN Resolve(BytesOf(text), kind, number, big) END;
+    IF (props.tag = String) OR (props.tag = Forced) THEN kind := String; number := 0; big := FALSE
+    ELSIF (props.tag = Float) & (kind = Integer) & IsDecimal(BytesOf(text)) THEN
+      kind := Float; number := FloatOf(BytesOf(text)); big := FALSE
+    ELSIF (props.tag # NoTag) & (props.tag # kind) THEN Fail(p, Syntax, TagMismatch, props.tagAt) END;
+    n.kind := kind; n.number := number; n.big := big; Complete(n);
+    IF props.anchor # NIL THEN Register(p, props.anchor, n, props.anchorAt) END
+  END
+END SetScalar;
+
+(* n is a map or an array, and its entries come next. *)
+PROCEDURE Open(VAR p: Parser; n: Node; kind: INTEGER; props: Props);
+BEGIN
+  n.kind := kind; n.open := TRUE;
+  IF (props.tag # NoTag) & (props.tag # Forced) & (props.tag # kind) THEN Fail(p, Syntax, TagMismatch, props.tagAt) END;
+  IF props.anchor # NIL THEN Register(p, props.anchor, n, props.anchorAt) END
+END Open;
+
+(* ---- Anchors and tags ---- *)
+
+(* The name after & or *. [103] *)
+PROCEDURE ReadName(VAR p: Parser; VAR name: Chunk);
+VAR start: INTEGER;
+BEGIN
+  INC(p.at); start := p.at;
+  WHILE (p.status = Ok) & IsSafe(p, 0, TRUE) DO INC(p.at, Width(p, FALSE)) END;
+  IF p.at = start THEN Fail(p, Syntax, WantAnchor, start - 1) END;
+  name := Stored(p, p.src, start, p.at - start, start - 1)
+END ReadName;
+
+(* One byte of a URI, decoded from %HH if it is written so. [39] FALSE if
+   there is none. In a tag, ! and the flow indicators need the %. [40] *)
+PROCEDURE ReadUri(VAR p: Parser; tag: BOOLEAN; VAR b: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  b := Peek(p, 0);
+  IF b = ORD("%") THEN
+    ok := (DigitOf(Peek(p, 1), 16) >= 0) & (DigitOf(Peek(p, 2), 16) >= 0);
+    IF ok THEN b := 16 * DigitOf(Peek(p, 1), 16) + DigitOf(Peek(p, 2), 16); INC(p.at, 3) END
+  ELSE
+    CASE b OF
+      35 (* # *), 59 (* ; *), 47 (* / *), 63 (* ? *), 58 (* : *), 64 (* @ *), 38 (* & *), 61 (* = *), 43 (* + *), 36 (* $ *),
+      95 (* _ *), 46 (* . *), 126 (* ~ *), 42 (* * *), 39 (* ' *), 40 (* ( *), 41 (* ) *): ok := TRUE
+    | 33 (* ! *), 44 (* , *), 91 (* [ *), 93 (* ] *): ok := ~tag
+    ELSE ok := IsWord(b) END;
+    IF ok THEN INC(p.at) END
+  END
+RETURN ok
+END ReadUri;
+
+PROCEDURE StartsWith(data: BYTES; word: STRING): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := LEN(data) >= LEN(word); i := 0;
+  WHILE same & (i < LEN(word)) DO same := data[i] = ORD(word[i]); INC(i) END
+RETURN same
+END StartsWith;
+
+(* [97] The kind that the tag names. *)
+PROCEDURE ReadTag(VAR p: Parser): INTEGER;
+VAR tag, start, n, b: INTEGER; g, name: Gather; uri, rest: BYTES; handle: Branch;
+BEGIN
+  start := p.at; tag := Forced;
+  IF Peek(p, 1) = ORD("<") THEN
+    INC(p.at, 2); WHILE ReadUri(p, FALSE, b) DO Put(g, b) END;
+    uri := Gathered(g);
+    IF (Peek(p, 0) # ORD(">")) OR (LEN(uri) = 0) OR Same(uri, "!") THEN Fail(p, Syntax, BadTag, start) ELSE INC(p.at) END
+  ELSE
+    n := 1; WHILE IsWord(Peek(p, n)) DO INC(n) END;
+    IF Peek(p, n) = ORD("!") THEN INC(n) ELSE n := 1 END;          (* The handle: ! or !! or !name! *)
+    handle := NIL; IF p.handles # NIL THEN handle := Find(p.handles, Stored(p, p.src, p.at, n, start)) END;
+    INC(p.at, n);
+    IF handle # NIL THEN PutStored(g, handle.value)
+    ELSIF n = 1 THEN Put(g, ORD("!"))
+    ELSIF n = 2 THEN PutWords(g, CoreTags)
+    ELSE Fail(p, Syntax, NoHandle, start) END;
+    n := p.at - start; WHILE ReadUri(p, TRUE, b) DO Put(g, b) END;
+    IF p.at - start = n THEN
+      IF n = 1 THEN uri := name.done ELSE Fail(p, Syntax, BadTag, start) END      (* ! alone, whatever %TAG says *)
+    ELSE uri := Gathered(g) END
+  END;
+  IF p.status = Ok THEN
+    IF LEN(uri) > 0 THEN
+      IF StartsWith(uri, CoreTags) THEN PutPart(name, uri, LEN(CoreTags), LEN(uri)); rest := Gathered(name) END;
+      IF Same(rest, "str") THEN tag := String
+      ELSIF Same(rest, "int") THEN tag := Integer
+      ELSIF Same(rest, "float") THEN tag := Float
+      ELSIF Same(rest, "bool") THEN tag := Boolean
+      ELSIF Same(rest, "null") THEN tag := Null
+      ELSIF Same(rest, "map") THEN tag := Map
+      ELSIF Same(rest, "seq") THEN tag := Array
+      ELSE Fail(p, Unsupported, UnknownTag, start) END
+    END
+  END
+RETURN tag
+END ReadTag;
+
+PROCEDURE AtProperty(p: Parser): BOOLEAN;
+RETURN (Peek(p, 0) = ORD("&")) OR (Peek(p, 0) = ORD("!"))
+END AtProperty;
+
+PROCEDURE HasProps(props: Props): BOOLEAN;
+RETURN (props.tag # NoTag) OR (props.anchor # NIL)
+END HasProps;
+
+PROCEDURE ReadProperty(VAR p: Parser; flow: BOOLEAN; VAR props: Props);
+VAR start: INTEGER;
+BEGIN
+  start := p.at; p.fresh := FALSE;
+  IF Peek(p, 0) = ORD("&") THEN
+    IF props.anchor # NIL THEN Fail(p, Syntax, TwoAnchors, start) END;
+    ReadName(p, props.anchor); props.anchorAt := start;
+    IF IsSafe(p, 0, flow) THEN Fail(p, Syntax, PropsSpace, start) END
+  ELSE
+    IF props.tag # NoTag THEN Fail(p, Syntax, TwoTags, start) END;
+    props.tag := ReadTag(p); props.tagAt := start;
+    IF IsSafe(p, 0, flow) & ~IsFlowSign(Peek(p, 0)) THEN Fail(p, Syntax, BadTag, start) END
+  END;
+  IF (Peek(p, 0) = ORD("[")) OR (Peek(p, 0) = ORD("{")) OR IsSafe(p, 0, flow) THEN Fail(p, Syntax, PropsSpace, start) END     (* [161] *)
+END ReadProperty;
+
+(* What stands in from belongs to the value of props too. *)
+PROCEDURE Merge(VAR p: Parser; VAR from, props: Props);
+VAR empty: Props;
+BEGIN
+  IF from.anchor # NIL THEN
+    IF props.anchor # NIL THEN Fail(p, Syntax, TwoAnchors, from.anchorAt) END;
+    props.anchor := from.anchor; props.anchorAt := from.anchorAt
+  END;
+  IF from.tag # NoTag THEN
+    IF props.tag # NoTag THEN Fail(p, Syntax, TwoTags, from.tagAt) END;
+    props.tag := from.tag; props.tagAt := from.tagAt
+  END;
+  from := empty
+END Merge;
+
+(* ---- Plain texts ---- *)
+
+(* Bytes of the source. *)
+PROCEDURE KeepPart(VAR p: Parser; start, end: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := start TO end - 1 DO Keep(p, p.src[i]) END
+END KeepPart;
+
+PROCEDURE KeepScalar(VAR p: Parser; scalar: INTEGER);
+VAR code: ARRAY 4 OF BYTE; n, i: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  n := 0; ASSERT(UTF8.Encode(code, n, scalar) = UTF8.Ok); FOR i := 0 TO n - 1 DO Keep(p, code[i]) END
+END KeepScalar;
+
+(* A line end between two lines of text is a space, and then each empty line is a
+   line end. [73] *)
+PROCEDURE KeepFold(VAR p: Parser; empty: INTEGER);
+VAR i: INTEGER;
+BEGIN IF empty = 0 THEN Keep(p, 32) ELSE FOR i := 1 TO empty DO Keep(p, 10) END END
+END KeepFold;
+
+(* The first character of a plain text is here. [126] *)
+PROCEDURE CheckPlainStart(VAR p: Parser; flow: BOOLEAN);
+VAR b: INTEGER;
+BEGIN
+  b := Peek(p, 0);
+  IF (b = ORD("-")) OR (b = ORD("?")) OR (b = ORD(":")) THEN
+    IF ~IsSafe(p, 1, flow) THEN
+      IF b = ORD(":") THEN Fail(p, Syntax, WantValue, p.at)
+      ELSIF flow THEN Fail(p, Syntax, BlockInFlow, p.at)
+      ELSE Fail(p, Syntax, NotKey, p.at) END
+    END
+  ELSIF flow & IsFlowSign(b) OR (b < 0) THEN Fail(p, Syntax, WantValue, p.at)
+  ELSIF (b = ORD("|")) OR (b = ORD(">")) THEN
+    IF flow THEN Fail(p, Syntax, BlockInFlow, p.at) ELSE Fail(p, Syntax, Reserved, p.at) END
+  ELSIF b = ORD("#") THEN Fail(p, Syntax, CommentSpace, p.at)
+  ELSIF (b = ORD("@")) OR (b = ORD("`")) OR (b = ORD("%")) OR IsFlowSign(b) THEN Fail(p, Syntax, Reserved, p.at) END
+END CheckPlainStart;
+
+(* The rest of a line of plain text, without blanks at its end. [132] *)
+PROCEDURE PlainLine(VAR p: Parser; flow: BOOLEAN);
+VAR b, start, n: INTEGER; more: BOOLEAN;
+BEGIN
+  start := p.at; more := TRUE;
+  WHILE more & (p.status = Ok) DO
+    n := Blanks(p); b := Peek(p, n);
+    more := ~IsGap(b) & ~((b = ORD("#")) & (n > 0)) & ~((b = ORD(":")) & ~IsSafe(p, n + 1, flow)) & ~(flow & IsFlowSign(b));
+    IF more THEN INC(p.at, n); INC(p.at, Width(p, FALSE)) END
+  END;
+  KeepPart(p, start, p.at)
+END PlainLine;
+
+(* Its later lines have at least indent spaces. [131] *)
+PROCEDURE ReadPlain(VAR p: Parser; indent: INTEGER; flow: BOOLEAN; VAR text: Chunk);
+VAR start, content, empty, b: INTEGER; more: BOOLEAN;
+BEGIN
+  CheckPlainStart(p, flow); text := NewText(p, p.at); p.fresh := FALSE; more := TRUE;
+  WHILE more & (p.status = Ok) DO
+    PlainLine(p, flow);
+    more := (p.status = Ok) & IsBreak(Peek(p, Blanks(p))) & NextLine(p, indent, start, content, empty);
+    IF more THEN
+      b := p.src[content];
+      more := (b # ORD("#")) & ~(flow & IsFlowSign(b)) & ~((b = ORD(":")) & ~IsSafe(p, content + 1 - p.at, flow))
+    END;
+    IF more THEN p.at := content; p.lineStart := start; KeepFold(p, empty) END
+  END
+END ReadPlain;
+
+(* ---- Texts in quotes ---- *)
+
+(* The digits of \x, \u or \U. *)
+PROCEDURE ReadCode(VAR p: Parser; at, digits: INTEGER): INTEGER;
+VAR i, n, code: INTEGER;
+BEGIN
+  code := 0; i := 0; n := 0;
+  WHILE (i < digits) & (n >= 0) DO
+    n := DigitOf(Peek(p, at + 2 + i), 16);
+    IF n < 0 THEN Fail(p, Syntax, BadEscape, p.at) ELSE code := 16 * code + n; INC(i) END
+  END
+RETURN code
+END ReadCode;
+
+(* A backslash and what follows, but no line end. [62] JSON writes characters
+   beyond FFFF as two \u, which are read as the one character they mean. *)
+PROCEDURE ReadEscape(VAR p: Parser);
+VAR code, low, digits: INTEGER;
+BEGIN
+  code := -1; digits := 0;
+  CASE Peek(p, 1) OF
+    48 (* 0 *): code := 0
+  | 97 (* a *): code := 7
+  | 98 (* b *): code := 8
+  | 116 (* t *), 9: code := 9
+  | 110 (* n *): code := 10
+  | 118 (* v *): code := 11
+  | 102 (* f *): code := 12
+  | 114 (* r *): code := 13
+  | 101 (* e *): code := 27
+  | 32, 34 (* " *), 47 (* / *), 92 (* \ *): code := Peek(p, 1)
+  | 78 (* N *): code := 85H
+  | 95 (* _ *): code := 0A0H
+  | 76 (* L *): code := 2028H
+  | 80 (* P *): code := 2029H
+  | 120 (* x *): digits := 2
+  | 117 (* u *): digits := 4
+  | 85 (* U *): digits := 8
+  ELSE Fail(p, Syntax, BadEscape, p.at) END;
+  IF digits > 0 THEN
+    code := ReadCode(p, 0, digits);
+    IF (digits = 4) & (code DIV 1024 = 36H) & (Peek(p, 6) = ORD("\\")) & (Peek(p, 7) = ORD("u")) THEN
+      low := ReadCode(p, 6, 4);   (* LIMITS.md#fixed-by-the-standard *)
+      IF low DIV 1024 = 37H THEN code := 10000H + (code - 0D800H) * 1024 + low - 0DC00H; INC(p.at, 6) END
+    END
+  END;
+  IF p.status = Ok THEN
+    IF UTF8.Width(code) < 0 THEN Fail(p, Syntax, BadScalar, p.at) ELSE KeepScalar(p, code); INC(p.at, 2 + digits) END
+  END
+END ReadEscape;
+
+(* On to the next line of a text in quotes that starts at open. *)
+PROCEDURE NextQuoted(VAR p: Parser; indent, open: INTEGER; VAR empty: INTEGER);
+VAR start, content, spaces: INTEGER;
+BEGIN
+  IF NextLine(p, indent, start, content, empty) THEN p.at := content; p.lineStart := start
+  ELSIF content >= LEN(p.src) THEN Fail(p, Syntax, NeverClosed, open)
+  ELSIF IsMarker(p, start - p.at) THEN Fail(p, Syntax, MarkerInside, start)
+  ELSE
+    spaces := SpacesAt(p, start - p.at); p.low := indent;
+    IF start + spaces < content THEN Fail(p, Syntax, Tab, start + spaces) ELSE Fail(p, Syntax, TextIndent, content) END
+  END
+END NextQuoted;
+
+(* A text in single or double quotes, from its first quote. Its later lines have
+   at least indent spaces. [109] [120] *)
+PROCEDURE ReadQuoted(VAR p: Parser; indent: INTEGER; VAR text: Chunk);
+VAR quote, b, n, open, empty, i: INTEGER; more: BOOLEAN;
+BEGIN
+  text := NewText(p, p.at); open := p.at; quote := Peek(p, 0); INC(p.at); p.fresh := FALSE; more := TRUE;
+  WHILE more & (p.status = Ok) DO
+    n := Blanks(p); b := Peek(p, n);
+    IF IsBreak(b) THEN NextQuoted(p, indent, open, empty); KeepFold(p, empty)      (* blanks before a line end do not count *)
+    ELSE
+      KeepPart(p, p.at, p.at + n); INC(p.at, n);
+      IF b < 0 THEN Fail(p, Syntax, NeverClosed, open)
+      ELSIF (b = quote) & (quote = ORD("'")) & (Peek(p, 1) = quote) THEN Keep(p, quote); INC(p.at, 2)
+      ELSIF b = quote THEN INC(p.at); more := FALSE
+      ELSIF (b = ORD("\\")) & (quote = ORD("\"")) THEN
+        IF IsBreak(Peek(p, 1)) THEN                                               (* [112] *)
+          INC(p.at); NextQuoted(p, indent, open, empty); FOR i := 1 TO empty DO Keep(p, 10) END
+        ELSE ReadEscape(p) END
+      ELSE n := Width(p, TRUE); KeepPart(p, p.at, p.at + n); INC(p.at, n) END
+    END
+  END
+END ReadQuoted;
+
+(* A plain text or one in quotes. json: it had quotes. *)
+PROCEDURE ReadScalar(VAR p: Parser; indent: INTEGER; flow: BOOLEAN; VAR text: Chunk; VAR json: BOOLEAN);
+BEGIN
+  json := (Peek(p, 0) = ORD("\"")) OR (Peek(p, 0) = ORD("'"));
+  IF json THEN ReadQuoted(p, indent, text) ELSE ReadPlain(p, indent, flow, text) END
+END ReadScalar;
+
+(* ---- Block texts ---- *)
+
+(* What follows | or > on its line. [162] *)
+PROCEDURE ReadHeader(VAR p: Parser; VAR digit, chomp: INTEGER);
+VAR b, i, at: INTEGER;
+BEGIN
+  digit := 0; chomp := 0; INC(p.at); p.fresh := FALSE;
+  FOR i := 1 TO 2 DO   (* LIMITS.md#fixed-by-the-standard *)
+    b := Peek(p, 0);
+    IF (digit = 0) & (b >= ORD("1")) & (b <= ORD("9")) THEN digit := b - 48; INC(p.at)
+    ELSIF (chomp = 0) & ((b = ORD("+")) OR (b = ORD("-"))) THEN chomp := b; INC(p.at) END
+  END;
+  at := p.at; INC(p.at, Blanks(p));
+  IF (Peek(p, 0) = ORD("#")) & (p.at > at) THEN SkipComment(p) END;
+  IF BreakSize(p, 0) > 0 THEN INC(p.at, BreakSize(p, 0)) ELSIF Peek(p, 0) >= 0 THEN Fail(p, Syntax, BadHeader, p.at) END
+END ReadHeader;
+
+(* The indentation of the text: that of its first line that is not empty. If
+   there is none, that of the longest empty line. [170] *)
+PROCEDURE FindIndent(VAR p: Parser; least: INTEGER): INTEGER;
+VAR at, spaces, longest, longestAt: INTEGER; more: BOOLEAN;
+BEGIN
+  at := 0; longest := 0; longestAt := 0; more := TRUE;
+  WHILE more DO
+    spaces := SpacesAt(p, at);
+    more := BreakSize(p, at + spaces) > 0;
+    IF more THEN
+      IF spaces > longest THEN longest := spaces; longestAt := at + spaces END;
+      INC(at, spaces + BreakSize(p, at + spaces))
+    END
+  END;
+  IF Peek(p, at + spaces) < 0 THEN spaces := Math.Max(spaces, Math.Max(longest, least))
+  ELSIF (spaces < least) OR (spaces = 0) & IsMarker(p, at) THEN spaces := Math.Max(longest, least)
+  ELSIF longest > spaces THEN Fail(p, Syntax, BlankDeeper, p.at + longestAt) END
+RETURN spaces
+END FindIndent;
+
+(* A literal or folded text, from its | or >, in a node with that indentation.
+   At the top of a document a digit counts from 0, as every program does that
+   writes such texts, although [170] says -1. *)
+PROCEDURE ReadBlock(VAR p: Parser; indent: INTEGER; VAR text: Chunk);
+VAR digit, chomp, breaks, start, spaces, i: INTEGER; folded, more, some, deep, wasDeep: BOOLEAN;
+BEGIN
+  text := NewText(p, p.at); folded := Peek(p, 0) = ORD(">"); ReadHeader(p, digit, chomp);
+  IF p.status = Ok THEN
+    IF digit > 0 THEN indent := Math.Max(indent, 0) + digit ELSE indent := FindIndent(p, indent + 1) END
+  END;
+  breaks := 0; some := FALSE; wasDeep := FALSE; more := p.at < LEN(p.src);
+  WHILE more & (p.status = Ok) DO
+    spaces := Math.Min(SpacesAt(p, 0), indent);
+    IF (spaces = 0) & IsMarker(p, 0) THEN more := FALSE
+    ELSIF BreakSize(p, spaces) > 0 THEN INC(breaks); INC(p.at, spaces + BreakSize(p, spaces))
+    ELSIF Peek(p, spaces) < 0 THEN more := FALSE
+    ELSIF spaces < indent THEN
+      IF Peek(p, spaces) = 9 THEN Fail(p, Syntax, Tab, p.at + spaces) END;
+      more := FALSE
+    ELSE
+      INC(p.at, indent); start := p.at; deep := IsWhite(Peek(p, 0));
+      WHILE (p.status = Ok) & (Peek(p, 0) >= 0) & ~IsBreak(Peek(p, 0)) DO INC(p.at, Width(p, FALSE)) END;
+      IF folded & some & ~deep & ~wasDeep THEN KeepFold(p, breaks - 1) ELSE FOR i := 1 TO breaks DO Keep(p, 10) END END;
+      KeepPart(p, start, p.at);
+      breaks := ORD(BreakSize(p, 0) > 0); INC(p.at, BreakSize(p, 0));
+      some := TRUE; wasDeep := deep; more := breaks > 0
+    END
+  END;
+  IF chomp = ORD("+") THEN FOR i := 1 TO breaks DO Keep(p, 10) END
+  ELSIF (chomp = 0) & some & (breaks > 0) THEN Keep(p, 10) END;
+  BeginLine(p)
+END ReadBlock;
+END YAML.

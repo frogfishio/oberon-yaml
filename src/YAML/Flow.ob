@@ -1,0 +1,149 @@
+MODULE YAML;
+(* Lists in [ ] and maps in { }, and the values in them. *)
+
+(* The bytes from start to here are a key without ?, and its colon is on the
+   same line. [154] *)
+PROCEDURE CheckKey(VAR p: Parser; start, line: INTEGER);
+VAR i, n: INTEGER;
+BEGIN
+  IF p.lineStart # line THEN Fail(p, Syntax, KeyLines, p.at)
+  ELSIF p.at - start > MaxKey THEN
+    n := 0; FOR i := start TO p.at - 1 DO IF p.src[i] DIV 64 # 2 THEN INC(n) END END;
+    IF n > MaxKey THEN Fail(p, Syntax, KeyLong, start) END
+  END
+END CheckKey;
+
+(* Skip inside brackets. Every line there needs the indentation, only a closing
+   bracket may be one space short of it: the specification does not allow that,
+   but many files have it, and it cannot mean anything else. *)
+PROCEDURE SkipFlow(VAR p: Parser; indent: INTEGER);
+VAR closing: BOOLEAN;
+BEGIN
+  Skip(p); closing := (Peek(p, 0) = ORD("]")) OR (Peek(p, 0) = ORD("}"));
+  IF p.status # Ok THEN
+  ELSIF p.at >= LEN(p.src) THEN Fail(p, Syntax, NeverEnded, p.bracket)
+  ELSIF p.ended THEN Fail(p, Syntax, MarkerInside, p.at)
+  ELSIF p.fresh & (p.indent < indent - ORD(closing)) THEN
+    p.low := indent;
+    IF p.tab THEN Fail(p, Syntax, Tab, p.lineStart + p.indent) ELSE Fail(p, Syntax, FlowIndent, p.at) END
+  ELSIF p.fresh & closing & p.tab & (p.indent < indent) THEN Fail(p, Syntax, Tab, p.lineStart + p.indent)
+  END
+END SkipFlow;
+
+(* A list or a map from its bracket on. Neither calls itself without making a
+   node one level further down. *)
+PROCEDURE ReadFlow(VAR p: Parser; n: Node; indent: INTEGER);
+VAR outside, close, wanted: INTEGER; open: BOOLEAN;
+
+  PROCEDURE AtEnd(): BOOLEAN;
+  RETURN (Peek(p, 0) = ORD(",")) OR (Peek(p, 0) = ORD("]")) OR (Peek(p, 0) = ORD("}"))
+  END AtEnd;
+
+  PROCEDURE SetEmpty(item: Node; at: INTEGER);
+  VAR none: Props;
+  BEGIN SetScalar(p, item, NIL, TRUE, none, at)
+  END SetEmpty;
+
+  (* [161] Properties, and then a value, or nothing. json: it had quotes or
+     brackets, so a colon may follow at once. *)
+  PROCEDURE ReadNode(item: Node; VAR json: BOOLEAN);
+  VAR props: Props; at: INTEGER; name, text: Chunk;
+  BEGIN
+    at := p.at; json := FALSE;
+    WHILE (p.status = Ok) & AtProperty(p) DO ReadProperty(p, TRUE, props); SkipFlow(p, indent) END;
+    IF p.status # Ok THEN
+    ELSIF HasProps(props) & (AtEnd() OR AtColon(p, TRUE)) THEN SetScalar(p, item, text, TRUE, props, at)
+    ELSIF Peek(p, 0) = ORD("*") THEN
+      IF HasProps(props) THEN Fail(p, Syntax, AliasProps, p.at) END;
+      at := p.at; p.fresh := FALSE; ReadName(p, name); item.start := at; item.plain := FALSE;
+      IF p.status = Ok THEN Expand(p, name, item, at) END
+    ELSIF (Peek(p, 0) = ORD("[")) OR (Peek(p, 0) = ORD("{")) THEN
+      json := TRUE; item.start := at;
+      IF Peek(p, 0) = ORD("[") THEN Open(p, item, Array, props) ELSE Open(p, item, Map, props) END;
+      IF p.status = Ok THEN ReadFlow(p, item, indent) END
+    ELSE ReadScalar(p, indent, TRUE, text, json); SetScalar(p, item, text, ~json, props, at) END
+  END ReadNode;
+
+  (* What follows the key in map, from its colon if there is one. *)
+  PROCEDURE ReadValue(map, key: Node; json: BOOLEAN);
+  VAR item: Node; colon, ignored: BOOLEAN;
+  BEGIN
+    item := AddKeyed(p, map, key); colon := Peek(p, 0) = ORD(":");
+    IF colon & ~json & IsSafe(p, 1, TRUE) THEN Fail(p, Syntax, ColonSpace, p.at) END;
+    IF p.status = Ok THEN
+      IF ~colon THEN SetEmpty(item, key.start)
+      ELSE
+        INC(p.at); p.fresh := FALSE;
+        IF ~json & IsFlowSign(Peek(p, 0)) & ~AtEnd() THEN Fail(p, Syntax, ColonSpace, p.at - 1) END;    (* [147] *)
+        SkipFlow(p, indent);
+        IF p.status = Ok THEN IF AtEnd() THEN SetEmpty(item, key.start) ELSE ReadNode(item, ignored) END END
+      END;
+      IF (item # NIL) & item.merges THEN CheckMerge(p, item) END
+    END
+  END ReadValue;
+
+  (* After ?, a key of any length and on any number of lines. *)
+  PROCEDURE ReadExplicit(map: Node);
+  VAR key: Node; json: BOOLEAN;
+  BEGIN
+    INC(p.at); p.fresh := FALSE; SkipFlow(p, indent); key := New(p, map, p.at); json := FALSE;
+    IF p.status = Ok THEN
+      IF AtEnd() OR AtColon(p, TRUE) THEN SetEmpty(key, p.at) ELSE ReadNode(key, json) END;
+      SkipFlow(p, indent); ReadValue(map, key, json)
+    END
+  END ReadExplicit;
+
+  (* One value, or one key with its value and no braces. [139] [150] *)
+  PROCEDURE ReadItem;
+  VAR item, key: Node; start, line: INTEGER; json: BOOLEAN; none: Props; text: Chunk;
+  BEGIN
+    start := p.at; line := p.lineStart; item := Add(p, n, start); json := FALSE;
+    IF p.status = Ok THEN
+      IF AtSign(p, "?") THEN Open(p, item, Map, none); ReadExplicit(item); Merged(p, item); Complete(item)
+      ELSE
+        IF AtColon(p, TRUE) THEN SetEmpty(item, start) ELSE ReadNode(item, json) END;
+        SkipFlow(p, indent);
+        IF (p.status = Ok) & (Peek(p, 0) = ORD(":")) THEN
+          CheckKey(p, start, line); key := New(p, item, start);
+          IF p.status = Ok THEN
+            key.kind := item.kind; key.number := item.number; key.big := item.big; key.plain := item.plain; key.text := item.text;
+            Complete(key); key.anchor := item.anchor; IF key.anchor # NIL THEN key.anchor.node := key END;
+            item.anchor := NIL; item.number := 0; item.big := FALSE; item.text := text; item.refers := NIL;
+            IF key.kind > Array THEN Open(p, item, Map, none) END;
+            ReadValue(item, key, json); Merged(p, item); Complete(item)
+          END
+        END
+      END
+    END
+  END ReadItem;
+
+  (* [142] *)
+  PROCEDURE ReadEntry;
+  VAR key: Node; json: BOOLEAN;
+  BEGIN
+    IF AtSign(p, "?") THEN ReadExplicit(n)
+    ELSE
+      key := New(p, n, p.at); json := FALSE;
+      IF p.status = Ok THEN
+        IF AtColon(p, TRUE) THEN SetEmpty(key, p.at) ELSE ReadNode(key, json) END;
+        SkipFlow(p, indent); ReadValue(n, key, json)
+      END
+    END
+  END ReadEntry;
+
+BEGIN
+  outside := p.bracket; p.bracket := p.at;
+  IF n.kind = Array THEN close := ORD("]"); wanted := WantBracket ELSE close := ORD("}"); wanted := WantBrace END;
+  INC(p.at); p.fresh := FALSE; SkipFlow(p, indent); open := TRUE;
+  WHILE open & (p.status = Ok) DO
+    IF Peek(p, 0) = close THEN INC(p.at); p.fresh := FALSE; open := FALSE
+    ELSE
+      IF n.kind = Array THEN ReadItem ELSE ReadEntry END;
+      SkipFlow(p, indent);
+      IF Peek(p, 0) = ORD(",") THEN INC(p.at); p.fresh := FALSE; SkipFlow(p, indent)
+      ELSIF Peek(p, 0) # close THEN Fail(p, Syntax, wanted, p.at) END
+    END
+  END;
+  p.bracket := outside; Merged(p, n); Complete(n)
+END ReadFlow;
+END YAML.

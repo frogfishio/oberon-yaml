@@ -1,0 +1,85 @@
+(* Read a configuration: single settings, a list, and every value with its
+   place. Then write one. *)
+MODULE Main;
+IMPORT YAML, Console := IO.Console, Text;
+
+CONST Service = """
+  # The demo service
+  title: demo
+  server:
+    host: localhost
+    port: 9000
+    country: no          # a text, as in all of YAML 1.2
+  routes:
+  - path: /
+    methods: [GET, HEAD]
+  - path: /admin
+    hosts: {a.example: 3}
+  notes: |
+    Two lines
+    of text.
+  """;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0) END Say;
+
+(* Everything below a map or an array. *)
+PROCEDURE Walk(value: YAML.Value);
+VAR item: YAML.Value; i: INTEGER;
+BEGIN
+  i := 0;
+  WHILE YAML.Next(value, i, item) DO
+    Say("line " + Text.FromInt(YAML.Line(item)) + ": " + YAML.Path(item) + " is " + YAML.KindName(YAML.Kind(item)));
+    Walk(item)
+  END
+END Walk;
+
+PROCEDURE Written(): STRING;
+VAR b: YAML.Builder; text: STRING; err: YAML.Error;
+BEGIN
+  YAML.BeginMap(b);
+    YAML.PutText(b, "country", "no");
+    YAML.PutInt(b, "port", 9000);
+    YAML.AddKey(b, "routes"); YAML.BeginArray(b);
+      YAML.AddText(b, "/"); YAML.AddText(b, "/admin");
+    YAML.EndArray(b);
+  YAML.EndMap(b);
+  ASSERT(YAML.Finish(b, text, err) = YAML.Ok)
+RETURN text
+END Written;
+
+PROCEDURE main(): INTEGER;
+VAR doc, routes, route: YAML.Value; err: YAML.Error; port, retries, weight, i: INTEGER; path, country: STRING;
+BEGIN
+  IF YAML.Parse(Service, doc, err) # YAML.Ok THEN Say(YAML.Explain(err)) END;
+
+  ASSERT(YAML.GetInt(doc, "server.port", port) = YAML.Ok);
+  ASSERT(port = 9000);
+  ASSERT((YAML.GetText(doc, "server.country", country) = YAML.Ok) & (country = "no"));
+  retries := 5;                                    (* the default *)
+  ASSERT(YAML.GetInt(doc, "server.retries", retries) = YAML.Missing);
+  ASSERT(retries = 5);
+  ASSERT(YAML.GetInt(doc, "server.host", port) = YAML.WrongType);
+
+  (* A key with a dot goes in quotes. *)
+  ASSERT(YAML.GetInt(doc, "routes[1].hosts.'a.example'", weight) = YAML.Ok);
+  ASSERT(weight = 3);
+
+  ASSERT(YAML.Get(doc, "routes", routes) = YAML.Ok);
+  i := 0;
+  WHILE YAML.Next(routes, i, route) DO
+    ASSERT(YAML.GetText(route, "path", path) = YAML.Ok);
+    Say("route " + path)
+  END;
+  Walk(doc);
+
+  (* A mistake is one sentence, and doc stays as it was. *)
+  ASSERT(YAML.Parse("server:\n  port:9000\n  host: localhost\n", doc, err) = YAML.Syntax);
+  ASSERT(YAML.Explain(err) = "line 2, column 7: a space is missing after this colon");
+  ASSERT(YAML.GetInt(doc, "server.port", port) = YAML.Ok);
+
+  (* These texts and this number read back the same, also in YAML 1.1. *)
+  ASSERT(Written() = "country: \"no\"\nport: 9000\nroutes:\n  - /\n  - /admin\n")
+RETURN 0
+END main;
+END Main.

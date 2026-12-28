@@ -1,0 +1,123 @@
+MODULE YAML;
+(* Directives, documents and streams. *)
+
+(* A word of a directive. *)
+PROCEDURE ReadWord(VAR p: Parser; VAR word: BYTES);
+VAR g: Gather; start: INTEGER;
+BEGIN
+  INC(p.at, Blanks(p)); start := p.at;
+  WHILE (p.status = Ok) & ~IsGap(Peek(p, 0)) DO INC(p.at, Width(p, FALSE)) END;
+  PutPart(g, p.src, start, p.at); word := Gathered(g)
+END ReadWord;
+
+(* [87] *)
+PROCEDURE CheckVersion(VAR p: Parser; word: BYTES; at: INTEGER);
+VAR i, minor: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := 0; ok := SkipDigits(word, 10, i) & (ByteAt(word, i) = ORD(".")); minor := i; INC(i);
+  ok := ok & SkipDigits(word, 10, i) & (i = LEN(word));
+  IF ~ok THEN Fail(p, Syntax, BadDirective, at)
+  ELSIF (minor # 1) OR (word[0] # ORD("1")) THEN Fail(p, Unsupported, BadVersion, at) END
+END CheckVersion;
+
+(* ! or !! or !name! [89] *)
+PROCEDURE IsHandle(word: BYTES): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 1; WHILE IsWord(ByteAt(word, i)) DO INC(i) END
+RETURN Same(word, "!") OR (ByteAt(word, 0) = ORD("!")) & (ByteAt(word, i) = ORD("!")) & (i = LEN(word) - 1)
+END IsHandle;
+
+(* [95] *)
+PROCEDURE ReadPrefix(VAR p: Parser; VAR prefix: Chunk);
+VAR start, b: INTEGER;
+BEGIN
+  INC(p.at, Blanks(p)); start := p.at; prefix := NewText(p, start);
+  IF Peek(p, 0) = ORD("!") THEN Keep(p, ORD("!")); INC(p.at)
+  ELSIF ReadUri(p, TRUE, b) THEN Keep(p, b)
+  ELSE Fail(p, Syntax, BadDirective, start) END;
+  WHILE ReadUri(p, FALSE, b) DO Keep(p, b) END;
+  IF ~IsGap(Peek(p, 0)) THEN Fail(p, Syntax, BadDirective, start) END
+END ReadPrefix;
+
+(* [82] A directive with another name means nothing, as [83] wants. *)
+PROCEDURE ReadDirective(VAR p: Parser; VAR version: BOOLEAN);
+VAR start, at, count: INTEGER; name, word, none: BYTES; handle, prefix: Chunk;
+BEGIN
+  start := p.at; p.fresh := FALSE; INC(p.at);
+  IF IsGap(Peek(p, 0)) THEN Fail(p, Syntax, BadDirective, start) END;
+  ReadWord(p, name);
+  IF Same(name, "YAML") THEN
+    IF version THEN Fail(p, Syntax, TwiceDirective, start) END;
+    version := TRUE; at := p.at + Blanks(p); ReadWord(p, word); CheckVersion(p, word, at)
+  ELSIF Same(name, "TAG") THEN
+    ReadWord(p, word); IF ~IsHandle(word) THEN Fail(p, Syntax, BadDirective, start) END;
+    count := LEN(word); name := none; word := none;                        (* None may live here, see Block. *)
+    handle := Stored(p, p.src, p.at - count, count, start);
+    IF Find(p.handles, handle) # NIL THEN Fail(p, Syntax, TwiceDirective, start) END;
+    ReadPrefix(p, prefix); AddBranch(p, p.handles, handle, prefix, NIL, start)
+  ELSE WHILE (p.status = Ok) & ~IsGap(Peek(p, Blanks(p))) & (Peek(p, Blanks(p)) # ORD("#")) DO ReadWord(p, word) END END;
+  FinishLine(p, BadDirective)
+END ReadDirective;
+
+(* Comments, and a byte order mark in front of them. [202] *)
+PROCEDURE SkipPrefix(VAR p: Parser);
+VAR from: INTEGER;
+BEGIN
+  REPEAT from := p.at; IF p.fresh & AtMark(p, 0) THEN INC(p.at, 3); BeginLine(p) END; Skip(p) UNTIL (p.at = from) OR (p.status # Ok)
+END SkipPrefix;
+
+PROCEDURE AtMarker(p: Parser; sign: CHAR): BOOLEAN;
+RETURN p.ended & (Peek(p, 0) = ORD(sign))
+END AtMarker;
+
+(* The number of bytes in one of the encodings that 5.2 tells apart by their
+   first bytes, 1 for UTF-8. *)
+PROCEDURE UnitSize(p: Parser): INTEGER;
+VAR a, b, size: INTEGER;
+BEGIN
+  a := Peek(p, 0); b := Peek(p, 1); size := 1;
+  IF (a = 0FEH) & (b = 0FFH) OR (a = 0FFH) & (b = 0FEH) OR (a = 0) & (b >= 0) OR (a > 0) & (b = 0) THEN size := 2 END
+RETURN size
+END UnitSize;
+
+(* many: any number of documents, as children of the root. Otherwise the root is
+   the document. [211] *)
+PROCEDURE ReadStream(VAR p: Parser; many: BOOLEAN);
+VAR doc: Node; bad, start, count: INTEGER; none: Props; version, more, bare: BOOLEAN;
+BEGIN
+  bad := BadByte(p.src);
+  IF UnitSize(p) > 1 THEN Fail(p, Unsupported, Encoding, 0)
+  ELSIF bad >= 0 THEN Fail(p, InvalidUTF8, NoReason, bad) END;
+  p.root := New(p, NIL, 0); count := 0; bare := TRUE;
+  IF p.root # NIL THEN Place(p, p.root, 0); p.root.kind := Array; p.root.open := TRUE; BeginLine(p) END;
+  more := p.status = Ok;
+  WHILE more DO
+    (* Here a document may start, bare says whether without --- too. *)
+    IF bare THEN SkipPrefix(p) ELSE Skip(p) END;
+    IF p.status # Ok THEN more := FALSE
+    ELSIF AtMarker(p, ".") THEN
+      INC(p.at, 3); p.fresh := FALSE; p.ended := FALSE; FinishLine(p, WantLineEnd); bare := TRUE
+    ELSIF p.at >= LEN(p.src) THEN more := FALSE
+    ELSE
+      start := p.at; version := FALSE; p.anchors := NIL; p.handles := NIL;
+      IF ~bare & ~p.ended THEN Fail(p, Syntax, WantDocument, start) END;
+      IF (Peek(p, 0) = ORD("%")) & (p.at = p.lineStart) THEN
+        WHILE (p.status = Ok) & ~p.ended & (Peek(p, 0) = ORD("%")) & (p.at = p.lineStart) DO ReadDirective(p, version) END;
+        IF ~AtMarker(p, "-") THEN Fail(p, Syntax, WantMarker, p.at) END
+      END;
+      INC(count);
+      IF many THEN doc := Add(p, p.root, start)
+      ELSE doc := p.root; IF count > 1 THEN Fail(p, ManyDocuments, NoReason, start) ELSIF p.status = Ok THEN Place(p, doc, start) END END;
+      IF p.status = Ok THEN
+        IF p.ended THEN INC(p.at, 3); p.fresh := FALSE; p.ended := FALSE END;
+        ReadBlockNode(p, doc, -1, FALSE, FALSE)
+      END;
+      bare := FALSE; more := p.status = Ok
+    END
+  END;
+  IF p.status = Ok THEN
+    IF many THEN Complete(p.root) ELSIF count = 0 THEN SetScalar(p, p.root, NIL, TRUE, none, 0) END
+  END
+END ReadStream;
+END YAML.

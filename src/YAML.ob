@@ -1,0 +1,487 @@
+(* The names, the types, the errors, and the calls that parse. The other parts, in src/YAML:
+   Scan.ob       bytes, lines and indentation
+   Tree.ob       the nodes, equal keys, anchors, and the change to a Value
+   Scalar.ob     texts in every style, the core schema, properties
+   Merge.ob      the merge key <<
+   Flow.ob       [ ] and { }
+   Block.ob      a node in block style: which kind it is
+   Collection.ob the entries of block collections
+   Document.ob   directives, documents and streams
+   Access.ob     reading by path and walking
+   Build.ob      writing
+   Change.ob     changing a document
+   Numbers in brackets are the productions of the specification, yaml.org/spec/1.2.2. *)
+(*! Do you choose the format of a new settings file? Take TOML: it has one way to write a thing, and no indentation that can go
+    wrong. Take this library where the file is YAML already, as for docker-compose and CI services. *)
+(** YAML 1.2 as one plain value: read it by path, walk through it, change it, build it, write it.
+
+    `LoadFile` reads a file and `Parse` a text, `LoadAll` and `ParseAll` a stream of documents. `GetInt(doc, "server.port", port)`
+    and its sisters read by path, and `Next` walks through a map or an array. `SetInt` and `Remove` change a document, and a
+    `Builder` makes a new one. `Format` and `SaveFile` write it. A reader of YAML 1.1 takes texts, and numbers from an INTEGER or
+    a REAL, for the same, but not every number that keeps its form: 012 is 10 there. Nothing has to be closed. It needs a heap.
+
+    Plain texts have the types of the core schema of YAML 1.2: no, on and 12:30 are texts, and 012 is 12. So mode: 0644 is 644.
+
+    Every call that gives a status gives Ok, which is 0, or another of the constants here. `Describe` and `Explain` put it in
+    words. *)
+MODULE YAML;
+IMPORT Files := IO.Files, IO, Strings := Text;
+
+CONST
+  (* The numbers of the statuses and of the first kinds are those of TOML, JSON.Document and CBOR.Document. *)
+  (** It worked. *)
+  Ok* = 0;
+  (** There is no value at that path, or it goes through a null. *)
+  Missing* = 1;
+  (** There is a value at that path, but of another kind, or the path goes through a value that has no parts. *)
+  WrongType* = 2;
+  (** The path is not written correctly. `Get` says how a path is written. This is a mistake in the program, not in the file. *)
+  InvalidPath* = 3;
+  (** The text is not YAML 1.2, or for a Builder: `AddNumber` got something that is no number. *)
+  Syntax* = 4;
+  (** A key is there twice in its map. *)
+  Duplicate* = 5;
+  (** The input is not UTF-8. *)
+  InvalidUTF8* = 6;
+  (** An integer that does not fit in 64 bits, or for GetReal a number beyond the largest REAL. *)
+  Overflow* = 7;
+  (** The input is over one of the Limits, or a Builder over its `Limit`. *)
+  TooLarge* = 8;
+  (** The Limits themselves are negative or too high. *)
+  InvalidRange* = 9;
+  (** There is not enough memory for the file or for a value. *)
+  NoSpace* = 10;
+  (** There is no such file. *)
+  FileMissing* = 11;
+  (** The file cannot be read. *)
+  CannotRead* = 12;
+  (** This is YAML 1.2, but this library does not read it. The README has the list. *)
+  Unsupported* = 13;
+  (** A second document starts, where only one was asked for. `ParseAll` and `LoadAll` read a stream of them. *)
+  ManyDocuments* = 14;
+  (** The calls of a Builder do not fit together, such as a value in a map without a key, or nothing was read into a Value. *)
+  InvalidState* = 15;
+  (** The file cannot be written. The old one, if there was one, is as it was. *)
+  CannotWrite* = 17;
+
+  (** The kind of a Value that nothing was read into. *)
+  None* = 0;
+  (** The kind of a map: keys and their values. *)
+  Map* = 1;
+  (** The kind of a list, which YAML calls a sequence. *)
+  Array* = 2;
+  (** The kind of a text. *)
+  String* = 3;
+  (** The kind of a whole number, of any size. *)
+  Integer* = 4;
+  (** The kind of a number with a point or an exponent, and of .inf and .nan *)
+  Float* = 5;
+  (** The kind of true and false. *)
+  Boolean* = 6;
+  (** The kind of null, of ~ and of nothing at all. *)
+  Null* = 7;
+
+  (** The highest value of `bytes` and `text` in Limits: 1 GiB. *)
+  MaxBytes* = 1073741824;   (* LIMITS.md#one-gibibyte *)
+  (** The highest value of `depth` in Limits. *)
+  MaxDepth* = 1000;   (* LIMITS.md#deepest *)
+  (** The highest value of `entries` and `aliased` in Limits. *)
+  MaxEntries* = 10000000;   (* LIMITS.md#most-values *)
+
+  MaxKey = 1024;   (* LIMITS.md#fixed-by-the-standard. Characters of a key without ?, from [154] and [155]. *)
+
+  (* What is wrong, for Explain. *)
+  NoReason = 0; Control = 1; Mark = 2; Encoding = 3; Tab = 4; Deeper = 5; Between = 6; TextIndent = 7; FlowIndent = 8;
+  NestedMap = 9; NestedList = 10; ListAfterProps = 11; ColonSpace = 12; DashSpace = 13; CommentSpace = 14; WantColon = 15;
+  WantDash = 16; KeyLines = 17; KeyLong = 18; NotKey = 19; ComplexKey = 20; SameText = 21; MergeKey = 22; BigKey = 23;
+  Twice = 24; WantValue = 25; Reserved = 26; BlockInFlow = 27; NeverClosed = 28; NeverEnded = 29; MarkerInside = 30;
+  WantLineEnd = 31; AfterQuote = 32; WantBracket = 34; WantBrace = 35; BadEscape = 36; BadScalar = 37;
+  BadHeader = 38; BlankDeeper = 39; WantAnchor = 40; TwoAnchors = 41; TwoTags = 42; AliasProps = 43; NoAnchor = 44;
+  Cycle = 45; BadTag = 46; NoHandle = 47; UnknownTag = 48; TagMismatch = 49; BadDirective = 50; TwiceDirective = 51;
+  BadVersion = 52; WantMarker = 53; WantDocument = 54; ManyBytes = 55; ManyEntries = 56; ManyAliased = 57; TooDeep = 58;
+  Denied = 59; IsDirectory = 60; BadPath = 61; WantQuestionSpace = 62; AliasColon = 63;
+  TextGoesOn = 64; MergeValue = 65; MergeText = 66; PropsSpace = 67; LongText = 68; WriteDenied = 69; NoFolder = 70; DiskFull = 71;
+  WantsKey = 72; IsWhole = 73; KeyAlone = 74; NoOpenMap = 75; NoOpenArray = 76; NotInMap = 77; IsNone = 78; IsEmpty = 79;
+  StillOpen = 80; NoNumber = 81; LongDocument = 82; ManyAliasBytes = 83;
+
+TYPE
+  (** A document, or any value in it: both are read in the same way. It is a plain value: assign it, keep it, forget it. A part
+      keeps the whole document in memory, but nothing keeps the text that it was read from. *)
+  Value* = RECORD nodes, text: BYTES; at: INTEGER END;
+
+  (*! Files with << between their keys, such as many for docker-compose? Set `mergeKeys`. *)
+  (** What a document may have, so that a file from a stranger cannot take all memory. Start from `Defaults` and change what you
+      need.
+
+      `bytes`: the size of the input, up to MaxBytes. `depth`: names and positions in the longest path, up to MaxDepth. `entries`:
+      values of every kind, also those that aliases add, up to MaxEntries. `text`: bytes of UTF-8 in one text, key or number, up to
+      MaxBytes. `aliased`: values that all aliases and merge keys together may add, up to MaxEntries. 0 refuses every alias and
+      every merge key. `aliasedBytes`: bytes of UTF-8 in the texts, keys and numbers that they add, up to MaxBytes. So a short
+      file cannot stand for a huge document. `mergeKeys`: TRUE reads a plain << as the merge key of YAML 1.1. FALSE refuses it,
+      since as an ordinary key it would hide the settings that the file means. *)
+  Limits* = RECORD
+    bytes*: INTEGER;
+    depth*: INTEGER;
+    entries*: INTEGER;
+    text*: INTEGER;
+    aliased*: INTEGER;
+    aliasedBytes*: INTEGER;
+    mergeKeys*: BOOLEAN
+  END;
+
+  (** What went wrong, and where. `Explain` makes a sentence of it.
+
+      `code`: the same status as the call gave. `name`: the name of a file, empty for other input. `line`, `column`: where in the
+      input, from 1, columns in characters. 0 if it is about no place. `offset`: the same place in bytes from 0, or -1. `key`: for
+      Duplicate, the path that is there twice. `firstLine`, `firstColumn`: for Duplicate, where it was defined before. Otherwise 0.
+      `call`: for a mistake with a Builder, which of your calls it was, from 1. Otherwise 0. `path`: for a mistake with a Builder,
+      the map or array where it was. *)
+  Error* = RECORD
+    code*: INTEGER;
+    name*: STRING;
+    line*, column*: INTEGER;
+    offset*: INTEGER;
+    key*: STRING;
+    firstLine*, firstColumn*: INTEGER;
+    call*: INTEGER;
+    path*: STRING;
+    reason, found, low, high: INTEGER
+  END;
+
+(* ---- Errors ---- *)
+
+(** A status in a few words, for a message: "there is no such value". After a failed Parse, LoadFile or Finish, `Explain` says
+    more. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "no error"
+  | Missing: s := "there is no such value"
+  | WrongType: s := "the value has another type"
+  | InvalidPath: s := "the path is not written correctly"
+  | Syntax: s := "this is not valid YAML"
+  | Duplicate: s := "a key is defined twice"
+  | InvalidUTF8: s := "this is not valid UTF-8"
+  | Overflow: s := "the number is out of range"
+  | TooLarge: s := "a size limit was exceeded"
+  | InvalidRange: s := "the limits are outside their range"
+  | NoSpace: s := "there is not enough memory"
+  | FileMissing: s := "the file does not exist"
+  | CannotRead: s := "the file cannot be read"
+  | CannotWrite: s := "the file cannot be written"
+  | Unsupported: s := "this part of YAML is not supported"
+  | ManyDocuments: s := "a second document starts here, but only one was expected"
+  | InvalidState: s := "the calls that write a document do not fit together"
+  ELSE s := "unknown status" END
+RETURN s
+END Describe;
+
+PROCEDURE Spaces(n: INTEGER): STRING;
+VAR s: STRING;
+BEGIN s := Strings.FromInt(n) + " spaces"; IF n = 1 THEN s := "1 space" END
+RETURN s
+END Spaces;
+
+(* Not longer than a message should be. *)
+PROCEDURE Short(s: STRING): STRING;
+CONST Long = 200;   (* LIMITS.md#length-of-a-name *)
+BEGIN IF LEN(s) > Long THEN ASSERT(Strings.Substr(s, 0, Long, s)); s := s + "..." END
+RETURN s
+END Short;
+
+PROCEDURE Reason(err: Error): STRING;
+VAR s: STRING;
+BEGIN
+  CASE err.reason OF
+    Control: s := "a control character cannot stand here; in double quotes it can be written as an escape such as \\x07"
+  | Mark: s := "a byte order mark cannot stand inside a document"
+  | Encoding: s := "this is UTF-16 or UTF-32; only UTF-8 is supported"
+  | Tab: s := "a tab cannot indent a line; use spaces"
+  | Deeper:
+      s := "this line is indented by " + Spaces(err.found) + ", but the entries above that it can belong to have " + Strings.FromInt(err.low)
+  | Between:
+      s := "this line is indented by " + Spaces(err.found) + ", but the entries above that it can belong to have " +
+           Strings.FromInt(err.low) + " or " + Strings.FromInt(err.high)
+  | TextIndent: s := "the text in quotes goes on here, so this line needs an indentation of at least " + Spaces(err.low)
+  | FlowIndent: s := "the brackets are still open here, so this line needs an indentation of at least " + Spaces(err.low)
+  | NestedMap: s := "a key cannot stand here; put it on the next line, or put quotes around a text that has a colon and a space"
+  | NestedList: s := "a list cannot start here; put its first - on the next line"
+  | ListAfterProps: s := "a list cannot start behind an anchor or a tag; put its first - on the next line"
+  | ColonSpace: s := "a space is missing after this colon"
+  | DashSpace: s := "a space is missing after this -"
+  | WantQuestionSpace: s := "a space is missing after this ?"
+  | CommentSpace: s := "a space is missing before this #"
+  | WantColon: s := "expected a colon and a space after this key; further lines of a text need a deeper indentation"
+  | WantDash: s := "expected - and a space, as for the other entries of this list"
+  | KeyLines: s := "a key must be on one line, together with its colon"
+  | TextGoesOn:
+      s := "this line is indented deeper than the key above, so it goes on with the text from line " + Strings.FromInt(err.low) +
+           " and cannot be a key"
+  | KeyLong: s := "a key can have at most 1024 characters, unless ? and a space stand before it"
+  | NotKey: s := "expected a key; the lines above with this indentation have keys, not entries of a list"
+  | ComplexKey: s := "a list or a map as a key is not supported"
+  | SameText: s := "this key and the key on line " + Strings.FromInt(err.firstLine) + " have the same text but different types, which is not supported"
+  | MergeKey: s := "the merge key << is not part of YAML 1.2; set mergeKeys in Limits to read it, or put it in quotes to have an ordinary key"
+  | MergeValue: s := "the value of the merge key << must be a map or a list of maps"
+  | MergeText: s := "this merges a key with the same text as the key on line " + Strings.FromInt(err.firstLine) + " but another type, which is not supported"
+  | BigKey: s := "a key in base 8 or 16 that does not fit in 64 bits is not supported"
+  | Twice:
+      s := "the key " + Short(err.key);
+      IF err.firstLine = 0 THEN s := s + " is there twice" ELSE s := s + " is already defined on line " + Strings.FromInt(err.firstLine) END
+  | WantValue: s := "expected a value"
+  | Reserved: s := "a text cannot start with this character; put quotes around the text"
+  | BlockInFlow: s := "this block style cannot stand inside [ ] or { }"
+  | NeverClosed: s := "the quote that starts here is never closed"
+  | NeverEnded: s := "the bracket that starts here is never closed"
+  | MarkerInside: s := "--- or ... at the start of a line ends the document, but a quote or a bracket is still open"
+  | WantLineEnd: s := "expected the end of the line"
+  | AfterQuote: s := "expected the end of the line after the closing quote; a quote inside a text is written \\\" or, in single quotes, ''"
+  | WantBracket: s := "expected a comma or ] after the value"
+  | WantBrace: s := "expected a comma or } after the value"
+  | BadEscape: s := "expected one of \\0 \\a \\b \\t \\n \\v \\f \\r \\e \\\" \\/ \\\\ \\N \\_ \\L \\P \\xXX \\uXXXX \\UXXXXXXXX; in single quotes a backslash is itself"
+  | BadScalar: s := "expected the code of a Unicode character"
+  | BadHeader: s := "after | or > only a digit from 1 to 9, + or - and a comment can stand on the same line"
+  | BlankDeeper: s := "this empty line has more spaces than the first line of the text"
+  | PropsSpace: s := "a space is missing after this anchor or tag"
+  | WantAnchor: s := "expected a name after this & or *"
+  | TwoAnchors: s := "a value can have only one anchor"
+  | TwoTags: s := "a value can have only one tag"
+  | AliasProps: s := "an alias cannot have an anchor or a tag"
+  | NoAnchor: s := "no anchor with this name stands before this alias; put quotes around a text that starts with *"
+  | AliasColon: s := "a space is missing between this alias and the colon"
+  | Cycle: s := "this alias stands inside the value that it names, which is not supported"
+  | BadTag: s := "this tag is not written correctly"
+  | NoHandle: s := "no %TAG directive defines the start of this tag"
+  | UnknownTag: s := "only the tags !!str !!int !!float !!bool !!null !!map and !!seq are supported"
+  | TagMismatch: s := "the value does not fit its tag"
+  | BadDirective: s := "this directive is not written correctly"
+  | TwiceDirective: s := "this directive is given twice"
+  | BadVersion: s := "only version 1 of YAML is supported"
+  | WantMarker: s := "expected --- after the directives"
+  | WantDocument: s := "the document is complete here; another one needs a line with --- before it"
+  | ManyBytes: s := "the input is larger than the limit"
+  | ManyEntries: s := "there are more values than the limit"
+  | ManyAliased: s := "the aliases add more values than the limit"
+  | ManyAliasBytes: s := "the aliases add more text than the limit aliasedBytes"
+  | TooDeep: s := "this is nested deeper than the limit"
+  | Denied: s := "no permission to read the file"
+  | IsDirectory: s := "this is a directory, not a file"
+  | BadPath: s := "this is not a valid file name"
+  | LongText: s := "this text, key or number is longer than the limit"
+  | WriteDenied: s := "no permission to write the file"
+  | NoFolder: s := "the folder does not exist"
+  | DiskFull: s := "there is no space left for the file"
+  | WantsKey: s := "a value in a map needs a key before it"
+  | IsWhole: s := "the document is already complete"
+  | KeyAlone: s := "the key before this has no value"
+  | NoOpenMap: s := "there is no map to end here"
+  | NoOpenArray: s := "there is no array to end here"
+  | NotInMap: s := "a key belongs only in a map"
+  | IsNone: s := "nothing was read into this value"
+  | IsEmpty: s := "nothing was added"
+  | StillOpen: s := "a map or an array is not ended"
+  | NoNumber: s := "this is not a number as YAML writes it"
+  | LongDocument: s := "the document is longer than the limit of its Builder"
+  ELSE s := Describe(err.code) END
+RETURN s
+END Reason;
+
+(** The error as one sentence, with its place: "config.yaml, line 4, column 1: a tab cannot indent a line; use spaces". It can hold
+    the name of a key, but never a value, since that could be a secret. Control characters in it are escaped, or a ? in the name of
+    a file, so it can go into a log. *)
+PROCEDURE Explain*(err: Error): STRING;
+VAR s: STRING; i: INTEGER;
+
+  PROCEDURE Add(VAR s: STRING; part: STRING);
+  BEGIN IF LEN(s) > 0 THEN s := s + ", " END; s := s + part
+  END Add;
+
+BEGIN
+  FOR i := 0 TO LEN(err.name) - 1 DO
+    IF IsUnsafe(ORD(err.name[i])) THEN s := s + "?" ELSE s := s + STR(err.name[i]) END
+  END;
+  IF err.line > 0 THEN Add(s, "line " + Strings.FromInt(err.line) + ", column " + Strings.FromInt(err.column))
+  ELSIF err.call > 0 THEN Add(s, "call " + Strings.FromInt(err.call)) END;
+  IF err.path # "" THEN Add(s, "in " + Short(err.path)) END;
+  IF LEN(s) > 0 THEN s := s + ": " END
+RETURN s + Reason(err)
+END Explain;
+
+(* ---- Parsing ---- *)
+
+(** Set the limits that `Parse`, `LoadFile` and the others use: 16777216 bytes, a depth of 100, 100000 values, 10000 of them from
+    aliases, 1048576 bytes of text from aliases, 16777216 bytes in one text, and no merge keys. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.bytes := 16777216; limits.depth := 100; limits.entries := 100000; limits.aliased := 10000;   (* LIMITS.md#defaults *)
+  limits.text := 16777216; limits.aliasedBytes := 1048576;   (* LIMITS.md#defaults *)
+  limits.mergeKeys := FALSE
+END Defaults;
+
+PROCEDURE Refuse(VAR err: Error; code, reason: INTEGER);
+BEGIN err.code := code; err.reason := reason; err.offset := -1
+END Refuse;
+
+PROCEDURE Blank(VAR err: Error; name: STRING);
+VAR blank: Error;
+BEGIN err := blank; err.name := name; err.offset := -1
+END Blank;
+
+PROCEDURE CheckLimits(limits: Limits; VAR err: Error): INTEGER;
+BEGIN
+  IF (limits.bytes < 0) OR (limits.bytes > MaxBytes) OR (limits.depth < 0) OR (limits.depth > MaxDepth) OR
+     (limits.entries < 0) OR (limits.entries > MaxEntries) OR (limits.text < 0) OR (limits.text > MaxBytes) OR
+     (limits.aliased < 0) OR (limits.aliased > MaxEntries) OR
+     (limits.aliasedBytes < 0) OR (limits.aliasedBytes > MaxBytes) THEN Refuse(err, InvalidRange, NoReason) END
+RETURN err.code
+END CheckLimits;
+
+(* err is blank but for its name. *)
+PROCEDURE Run(data: BYTES; limits: Limits; many: BOOLEAN; VAR doc: Value; VAR err: Error): INTEGER;
+VAR p: Parser; v: Value;
+BEGIN
+  IF LEN(data) > limits.bytes THEN Refuse(err, TooLarge, ManyBytes)
+  ELSE
+    p.src := data; p.limits := limits; ReadStream(p, many);
+    IF p.status = Ok THEN Freeze(p.root, v); doc := v
+    ELSE
+      Locate(p, p.errorAt);
+      err.code := p.status; err.reason := p.reason; err.offset := p.errorAt; err.line := p.line; err.column := p.column;
+      err.found := p.found; err.low := p.low; err.high := p.high;
+      IF p.clash # NIL THEN
+        err.firstLine := p.clash.line; err.firstColumn := p.clash.column;
+        IF err.code = Duplicate THEN Freeze(p.root, v); v.at := p.clash.place; err.key := Path(v) END;
+        IF (err.code = Duplicate) & (LEN(err.key) = 0) THEN
+          err.key := Quote(Decoded(BytesOf(p.clash.key), 0, p.clash.key.count))
+        END
+      END
+    END;
+    Release(p)
+  END
+RETURN err.code
+END Run;
+
+PROCEDURE RunFile(path: STRING; limits: Limits; many: BOOLEAN; VAR doc: Value; VAR err: Error): INTEGER;
+VAR data: BYTES; report: Files.Report; status: INTEGER;
+BEGIN
+  Blank(err, path); status := CheckLimits(limits, err);
+  IF status = Ok THEN
+    IF Files.ReadAll(path, limits.bytes, data, report) = IO.Ok THEN status := Run(data, limits, many, doc, err)
+    ELSE
+      CASE report.reason OF
+        Files.Missing: Refuse(err, FileMissing, NoReason)
+      | Files.TooLarge: Refuse(err, TooLarge, ManyBytes)
+      | Files.NoMemory: Refuse(err, NoSpace, NoReason)
+      | Files.Denied: Refuse(err, CannotRead, Denied)
+      | Files.IsDirectory: Refuse(err, CannotRead, IsDirectory)
+      | Files.InvalidPath: Refuse(err, CannotRead, BadPath)
+      ELSE Refuse(err, CannotRead, NoReason) END;
+      status := err.code
+    END
+  END
+RETURN status
+END RunFile;
+
+(** Read one document from the bytes of a UTF-8 text as `ParseBytes` does, but with your own limits. Lower them for input from
+    strangers. InvalidRange if one of them is below 0 or over its highest value. `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE ParseBytesWithin*(data: BYTES; limits: Limits; VAR doc: Value; VAR err: Error): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  Blank(err, ""); status := CheckLimits(limits, err);
+  IF status = Ok THEN status := Run(data, limits, FALSE, doc, err) END
+RETURN status
+END ParseBytesWithin;
+
+(** Read one document from a text as `Parse` does, but with your own limits. *)
+PROCEDURE ParseWithin*(text: STRING; limits: Limits; VAR doc: Value; VAR err: Error): INTEGER;
+RETURN ParseBytesWithin(Encoded(text), limits, doc, err)
+END ParseWithin;
+
+(** Read one document from the bytes of a UTF-8 text, with the limits of `Defaults`. An empty input is a Null. `doc` changes only on
+    Ok. `err` is always set. *)
+PROCEDURE ParseBytes*(data: BYTES; VAR doc: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ParseBytesWithin(data, limits, doc, err)
+END ParseBytes;
+
+(** Read one document from a text, with the limits of `Defaults`. ManyDocuments if a second one starts: `ParseAll` reads those.
+    `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE Parse*(text: STRING; VAR doc: Value; VAR err: Error): INTEGER;
+RETURN ParseBytes(Encoded(text), doc, err)
+END Parse;
+
+(** Read one document from a file as `LoadFile` does, but with your own limits. *)
+PROCEDURE LoadFileWithin*(path: STRING; limits: Limits; VAR doc: Value; VAR err: Error): INTEGER;
+RETURN RunFile(path, limits, FALSE, doc, err)
+END LoadFileWithin;
+
+(** Read one document from a file, with the limits of `Defaults`. FileMissing if there is no such file, and CannotRead if it cannot
+    be read. `doc` changes only on Ok, so a program that reads its settings again keeps the old ones after a mistake.
+    A named pipe is CannotRead at once. A program built by Oberon 1.2 waits there for a writer first. *)
+PROCEDURE LoadFile*(path: STRING; VAR doc: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN LoadFileWithin(path, limits, doc, err)
+END LoadFile;
+
+(** Read all documents from the bytes of a UTF-8 text as `ParseAllBytes` does, but with your own limits. They are for all documents
+    together. *)
+PROCEDURE ParseAllBytesWithin*(data: BYTES; limits: Limits; VAR docs: Value; VAR err: Error): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  Blank(err, ""); status := CheckLimits(limits, err);
+  IF status = Ok THEN status := Run(data, limits, TRUE, docs, err) END
+RETURN status
+END ParseAllBytesWithin;
+
+(** Read all documents from a text as `ParseAll` does, but with your own limits. *)
+PROCEDURE ParseAllWithin*(text: STRING; limits: Limits; VAR docs: Value; VAR err: Error): INTEGER;
+RETURN ParseAllBytesWithin(Encoded(text), limits, docs, err)
+END ParseAllWithin;
+
+(** Read all documents from the bytes of a UTF-8 text, with the limits of `Defaults`. The rest is as with `ParseAll`. *)
+PROCEDURE ParseAllBytes*(data: BYTES; VAR docs: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ParseAllBytesWithin(data, limits, docs, err)
+END ParseAllBytes;
+
+(** Read a stream of any number of documents, none too, with --- between them. `docs` is an Array of them: walk it with `Next`, or
+    read it by path as [1].name. `docs` changes only on Ok. *)
+PROCEDURE ParseAll*(text: STRING; VAR docs: Value; VAR err: Error): INTEGER;
+RETURN ParseAllBytes(Encoded(text), docs, err)
+END ParseAll;
+
+(** Read all documents from a file as `LoadAll` does, but with your own limits. *)
+PROCEDURE LoadAllWithin*(path: STRING; limits: Limits; VAR docs: Value; VAR err: Error): INTEGER;
+RETURN RunFile(path, limits, TRUE, docs, err)
+END LoadAllWithin;
+
+(** Read all documents from a file, with the limits of `Defaults`. The rest is as with `ParseAll` and `LoadFile`. *)
+PROCEDURE LoadAll*(path: STRING; VAR docs: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN LoadAllWithin(path, limits, docs, err)
+END LoadAll;
+
+(** Write a document to a file, as `FormatIndented` writes it with 2 spaces. Another program sees the old file or the new one, never
+    a part, and a failure leaves the old one. The new file is only for its owner, mode 0600, whatever the old one was, and it takes
+    the place of a symbolic link. CannotWrite if that fails. InvalidState for a `doc` that nothing was read into. *)
+PROCEDURE SaveFile*(path: STRING; doc: Value; VAR err: Error): INTEGER;
+VAR report: Files.Report;
+BEGIN
+  Blank(err, path);
+  IF Kind(doc) = None THEN Refuse(err, InvalidState, IsNone)
+  ELSIF Files.Replace(path, FormatBytes(doc, 2), report) # IO.Ok THEN
+    CASE report.reason OF
+      Files.Missing: Refuse(err, CannotWrite, NoFolder)
+    | Files.Denied: Refuse(err, CannotWrite, WriteDenied)
+    | Files.IsDirectory: Refuse(err, CannotWrite, IsDirectory)
+    | Files.InvalidPath: Refuse(err, CannotWrite, BadPath)
+    | Files.StorageFull: Refuse(err, CannotWrite, DiskFull)
+    ELSE Refuse(err, CannotWrite, NoReason) END
+  END
+RETURN err.code
+END SaveFile;
+END YAML.

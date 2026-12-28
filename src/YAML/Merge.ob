@@ -1,0 +1,78 @@
+MODULE YAML;
+(* The merge key << of YAML 1.1, yaml.org/type/merge.html, where Limits ask for
+   it. Its value is read as any other, but into a node beside the entries of the
+   map. An alias there only refers to what it names. When the map is complete,
+   it gets copies of the entries that it does not have. *)
+
+PROCEDURE Meant(n: Node): Node;
+BEGIN IF n.refers # NIL THEN n := n.refers END
+RETURN n
+END Meant;
+
+(* The value of << is a map or a list of maps. Each map counts as added, also an
+   empty one: many maps that merge the same long list are much work too. *)
+PROCEDURE CheckMerge(VAR p: Parser; merge: Node);
+VAR n: Node;
+
+  PROCEDURE Source(VAR p: Parser; n: Node);
+  VAR item: Node;
+  BEGIN
+    item := Meant(n);
+    IF item.kind # Map THEN Fail(p, Syntax, MergeValue, n.start)
+    ELSIF p.aliased = p.limits.aliased THEN Fail(p, TooLarge, ManyAliased, n.start)
+    ELSE INC(p.aliased) END
+  END Source;
+
+BEGIN
+  IF p.status = Ok THEN
+    n := Meant(merge);
+    IF n.kind = Array THEN
+      n := n.first;
+      WHILE (n # NIL) & (p.status = Ok) DO Source(p, n); n := n.next END
+    ELSE Source(p, merge) END
+  END
+END CheckMerge;
+
+(* What map has already stays, whether it stands before or after <<. All values
+   and texts of source count as added, so that a file cannot ask for much work with many
+   merges that add nothing. CheckMerge has counted source itself. *)
+PROCEDURE MergeMap(VAR p: Parser; source, map: Node; at: INTEGER);
+VAR child, new: Node; same: Branch;
+BEGIN
+  IF p.aliased + source.size - 1 > p.limits.aliased THEN Fail(p, TooLarge, ManyAliased, at)
+  ELSIF p.aliasedBytes + source.bytes > p.limits.aliasedBytes THEN Fail(p, TooLarge, ManyAliasBytes, at)
+  ELSE INC(p.aliased, source.size - 1); INC(p.aliasedBytes, source.bytes) END;
+  child := source.first;
+  WHILE (child # NIL) & (p.status = Ok) DO
+    same := Find(map.names, child.key);
+    IF same # NIL THEN
+      IF same.node.keyKind # child.keyKind THEN p.clash := same.node; Fail(p, Unsupported, MergeText, at) END
+    ELSIF (child.keyKind = String) OR (Find(map.typed, child.value) = NIL) THEN
+      IF p.entries + child.size > p.limits.entries THEN Fail(p, TooLarge, ManyEntries, at)
+      ELSE
+        INC(p.entries, child.size); new := NewCopy(p, child, map, at);
+        IF new # NIL THEN
+          IF new.keyKind # String THEN AddBranch(p, map.typed, new.value, NIL, new, at) END;
+          Copy(p, child, new, at)
+        END
+      END
+    END;
+    child := child.next
+  END
+END MergeMap;
+
+(* All entries of the map are read. *)
+PROCEDURE Merged(VAR p: Parser; map: Node);
+VAR source, n: Node;
+BEGIN
+  IF (p.status = Ok) & (map.merge # NIL) THEN
+    source := Meant(map.merge);
+    IF source.kind = Map THEN MergeMap(p, source, map, map.merge.start)
+    ELSE
+      n := source.first;
+      WHILE (n # NIL) & (p.status = Ok) DO MergeMap(p, Meant(n), map, n.start); n := n.next END
+    END;
+    map.merge := NIL
+  END
+END Merged;
+END YAML.

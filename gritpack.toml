@@ -1,0 +1,14 @@
+[package]
+name = "@oberon/yaml"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Reads YAML 1.2 into one plain value, with the place of everything, changes it, and writes it."
+keywords = ["oberon", "oberon-07z", "yaml", "config", "parser", "writer"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/stdlib" = "^1.0.0"

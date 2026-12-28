@@ -1,0 +1,424 @@
+MODULE YAML;
+(* The nodes of a document while it is read, and the plain Value they become. *)
+
+CONST
+  (* A Value is its nodes, NodeSize bytes each in little-endian fields, and the
+     UTF-8 of all keys and scalars. Node 0 is the root. The children of a node
+     follow each other, in the order of the file. *)
+  NodeSize = 52;
+  KindAt = 0;                    (* Plus Big for an integer beyond 64 bits, plus KeyKind times the kind of the key. *)
+  ParentAt = 4; LineAt = 8; ColumnAt = 12;
+  KeyAt = 16; KeySize = 20;
+  LeftAt = 24; RightAt = 28;     (* Smaller and larger keys of the same map, 0 for none. *)
+  FirstAt = 32;                  (* First child, or start of the text. *)
+  CountAt = 36;                  (* Children, or bytes of text. *)
+  RootAt = 40;                   (* The child to start a search at. *)
+  NumberAt = 44;                 (* Eight bytes: integer, bits of a float, truth. *)
+  Big = 256; KeyKind = 65536;
+
+TYPE
+  (* The bytes of all texts, keys and names of a file follow each other in blocks.
+     A value of type BYTES for each would be shorter to write, but with the heap of
+     Oberon 1.2 thousands of them become slow. So Keep writes a text here byte by byte
+     as it is read. A value of type BYTES that only lives while something is made with
+     NEW can leave a gap behind it. If nothing fills these gaps, all that is made later
+     has to look past them: see ReadDirective, where that made 3,000 %TAG and a value for
+     each take 9 seconds in place of 0.3. *)
+  Block = POINTER TO BlockRecord;
+  BlockRecord = RECORD data: ARRAY 4096 OF BYTE; next, older: Block; serial: INTEGER END;   (* LIMITS.md#blocks-for-copying *)
+
+  (* Some of these bytes, from start in block on. The copies made for aliases
+     share them, so that these take no room. *)
+  Chunk = POINTER TO ChunkRecord;
+  ChunkRecord = RECORD block: Block; start, count, place, serial: INTEGER; placed: BOOLEAN; older: Chunk END;
+
+  Node = POINTER TO NodeRecord;
+  (* An AA tree. Its balance keeps a search short for any order of keys, so that
+     a hostile file cannot make it slow. *)
+  Branch = POINTER TO BranchRecord;
+  NodeRecord = RECORD
+    kind, keyKind, start, line, column, depth, count: INTEGER;
+    big, plain, open: BOOLEAN;                 (* plain: without quotes and tag. open: still being read. *)
+    number: INTEGER;
+    key, text: Chunk;
+    parent, first, last, next: Node;
+    names, typed: Branch;                      (* The children by the text of their keys, and by the value. *)
+    value: Chunk;                              (* Of its key, see Canonical. NIL for a text. *)
+    merge: Node;                               (* What << has in this map. It is no child. *)
+    merges: BOOLEAN;                           (* This is such a node. *)
+    refers: Node;                              (* For an alias below <<: the value that it names, not copied. *)
+    anchor: Branch;
+    size, height: INTEGER;                     (* Of everything from here down, once it is complete. *)
+    bytes: INTEGER;                            (* The same for its texts and keys, but without its own key. *)
+    older: Node; serial: INTEGER;              (* All nodes, to free them. *)
+    place: INTEGER; queue: Node                (* The numbering of Freeze. *)
+  END;
+
+  BranchRecord = RECORD key, value: Chunk; node: Node; chunk: Chunk; left, right, older: Branch; level, serial: INTEGER END;
+
+(* What is made gets a number, so that Release can go backwards. *)
+PROCEDURE Serial(VAR p: Parser): INTEGER;
+BEGIN INC(p.made)
+RETURN p.made
+END Serial;
+
+(* ---- Bytes that stay ---- *)
+
+(* An empty text, kept until Release. NIL on failure. Keep adds to the newest. *)
+PROCEDURE NewText(VAR p: Parser; at: INTEGER): Chunk;
+VAR c: Chunk;
+BEGIN
+  NEW(c);
+  IF c = NIL THEN Fail(p, NoSpace, NoReason, at)
+  ELSE c.serial := Serial(p); c.older := p.chunks; p.chunks := c; c.block := p.blocks; c.start := p.used END
+RETURN c
+END NewText;
+
+PROCEDURE Keep(VAR p: Parser; b: INTEGER);
+VAR block: Block;
+BEGIN
+  IF (p.blocks = NIL) OR (p.used = LEN(p.blocks.data)) THEN
+    NEW(block);
+    IF block = NIL THEN Fail(p, NoSpace, NoReason, p.at)
+    ELSE
+      block.serial := Serial(p); block.older := p.blocks; IF p.blocks # NIL THEN p.blocks.next := block END;
+      p.blocks := block; p.used := 0;
+      IF (p.chunks # NIL) & (p.chunks.count = 0) THEN p.chunks.block := block; p.chunks.start := 0 END
+    END
+  END;
+  IF p.status = Ok THEN p.blocks.data[p.used] := b; INC(p.used); INC(p.chunks.count) END
+END Keep;
+
+PROCEDURE KeepField(VAR p: Parser; value, size: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 1 TO size DO Keep(p, value MOD 256); value := value DIV 256 END
+END KeepField;
+
+(* Count bytes of data from start on. NIL on failure. *)
+PROCEDURE Stored(VAR p: Parser; data: BYTES; start, count, at: INTEGER): Chunk;
+VAR c: Chunk; i: INTEGER;
+BEGIN c := NewText(p, at); FOR i := start TO start + count - 1 DO Keep(p, data[i]) END
+RETURN c
+END Stored;
+
+PROCEDURE PutStored(VAR g: Gather; c: Chunk);
+VAR b: Block; at, i: INTEGER;
+BEGIN
+  b := c.block; at := c.start;
+  FOR i := 1 TO c.count DO IF at = LEN(b.data) THEN b := b.next; at := 0 END; Put(g, b.data[at]); INC(at) END
+END PutStored;
+
+PROCEDURE BytesOf(c: Chunk): BYTES;
+VAR g: Gather;
+BEGIN PutStored(g, c)
+RETURN Gathered(g)
+END BytesOf;
+
+(* Below 0 if a comes first, 0 if both are the same bytes. *)
+PROCEDURE Order(a, b: Chunk): INTEGER;
+VAR x, y: Block; i, k, left, order: INTEGER;
+BEGIN
+  order := 0;
+  IF a # b THEN
+    x := a.block; y := b.block; i := a.start; k := b.start; left := a.count; IF b.count < left THEN left := b.count END;
+    WHILE (order = 0) & (left > 0) DO
+      IF i = LEN(x.data) THEN x := x.next; i := 0 END;
+      IF k = LEN(y.data) THEN y := y.next; k := 0 END;
+      order := x.data[i] - y.data[k]; INC(i); INC(k); DEC(left)
+    END;
+    IF order = 0 THEN order := a.count - b.count END
+  END
+RETURN order
+END Order;
+
+(* ---- Trees by key ---- *)
+
+(* NIL if there is none, or if there was no room for key. *)
+PROCEDURE Find(t: Branch; key: Chunk): Branch;
+VAR order: INTEGER;
+BEGIN
+  IF key = NIL THEN t := NIL END; order := 1;
+  WHILE (t # NIL) & (order # 0) DO
+    order := Order(key, t.key); IF order < 0 THEN t := t.left ELSIF order > 0 THEN t := t.right END
+  END
+RETURN t
+END Find;
+
+PROCEDURE Insert(VAR t: Branch; n: Branch);
+VAR other: Branch;
+BEGIN
+  IF t = NIL THEN t := n; n.level := 1
+  ELSE
+    IF Order(n.key, t.key) < 0 THEN Insert(t.left, n) ELSE Insert(t.right, n) END;
+    IF (t.left # NIL) & (t.left.level = t.level) THEN
+      other := t.left; t.left := other.right; other.right := t; t := other
+    END;
+    IF (t.right # NIL) & (t.right.right # NIL) & (t.right.right.level = t.level) THEN
+      other := t.right; t.right := other.left; other.left := t; t := other; INC(t.level)
+    END
+  END
+END Insert;
+
+(* Nothing after a failure, since there may be no key then. *)
+PROCEDURE AddBranch(VAR p: Parser; VAR t: Branch; key, value: Chunk; node: Node; at: INTEGER);
+VAR b: Branch;
+BEGIN
+  b := NIL; IF p.status = Ok THEN NEW(b) END;
+  IF p.status # Ok THEN
+  ELSIF b = NIL THEN Fail(p, NoSpace, NoReason, at)
+  ELSE b.serial := Serial(p); b.older := p.branches; p.branches := b; b.key := key; b.value := value; b.node := node; Insert(t, b) END
+END AddBranch;
+
+(* ---- Nodes ---- *)
+
+PROCEDURE NewChunk(VAR p: Parser; data: BYTES; at: INTEGER): Chunk;
+VAR c: Chunk;
+BEGIN
+  c := NIL; IF LEN(data) > p.limits.text THEN Fail(p, TooLarge, LongText, at) ELSE c := Stored(p, data, 0, LEN(data), at) END
+RETURN c
+END NewChunk;
+
+(* A node that would be a child of parent. NIL on failure. Every level of
+   nesting makes one first, so the depth limit bounds all recursion. *)
+PROCEDURE New(VAR p: Parser; parent: Node; at: INTEGER): Node;
+VAR n: Node; depth: INTEGER;
+BEGIN
+  depth := 0; IF parent # NIL THEN depth := parent.depth + 1 END;
+  IF p.status # Ok THEN n := NIL
+  ELSIF depth > p.limits.depth THEN Fail(p, TooLarge, TooDeep, at)
+  ELSE
+    NEW(n);
+    IF n = NIL THEN Fail(p, NoSpace, NoReason, at)
+    ELSE n.serial := Serial(p); n.older := p.newest; p.newest := n; n.depth := depth; n.parent := parent; n.start := at END
+  END
+RETURN n
+END New;
+
+PROCEDURE Place(VAR p: Parser; n: Node; at: INTEGER);
+BEGIN Locate(p, at); n.line := p.line; n.column := p.column; n.start := at
+END Place;
+
+PROCEDURE Attach(parent, n: Node);
+BEGIN
+  INC(parent.count);
+  IF parent.last = NIL THEN parent.first := n ELSE parent.last.next := n END;
+  parent.last := n
+END Attach;
+
+(* A node that counts, with its place. *)
+PROCEDURE NewEntry(VAR p: Parser; parent: Node; at: INTEGER): Node;
+VAR n: Node;
+BEGIN
+  n := New(p, parent, at);
+  IF (n # NIL) & (p.entries = p.limits.entries) THEN Fail(p, TooLarge, ManyEntries, at); n := NIL END;
+  IF n # NIL THEN INC(p.entries); Place(p, n, at) END
+RETURN n
+END NewEntry;
+
+(* A new last child of parent. *)
+PROCEDURE Add(VAR p: Parser; parent: Node; at: INTEGER): Node;
+VAR n: Node;
+BEGIN n := NewEntry(p, parent, at); IF n # NIL THEN Attach(parent, n) END
+RETURN n
+END Add;
+
+PROCEDURE LengthOf(c: Chunk): INTEGER;
+VAR length: INTEGER;
+BEGIN length := 0; IF c # NIL THEN length := c.count END
+RETURN length
+END LengthOf;
+
+(* All of n is read now. *)
+PROCEDURE Complete(n: Node);
+VAR child: Node;
+BEGIN
+  n.open := FALSE; n.size := 1; n.height := 0; n.bytes := LengthOf(n.text); child := n.first;
+  IF n.refers # NIL THEN n.size := n.refers.size; n.height := n.refers.height; n.bytes := n.refers.bytes END;
+  WHILE child # NIL DO
+    INC(n.size, child.size); INC(n.bytes, LengthOf(child.key) + child.bytes); IF child.height >= n.height THEN n.height := child.height + 1 END;
+    child := child.next
+  END
+END Complete;
+
+PROCEDURE PutField(VAR g: Gather; value, size: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 1 TO size DO Put(g, value MOD 256); value := value DIV 256 END
+END PutField;
+
+(* Equal keys have equal ones of these, whatever way they are written. For
+   floats 0.0 and -0.0 are the same, and every .nan. *)
+PROCEDURE Canonical(VAR p: Parser; key: Node): Chunk;
+VAR c: Chunk; b: Block; at, i, digit: INTEGER; some: BOOLEAN;
+BEGIN
+  c := NewText(p, key.start); Keep(p, key.kind);
+  IF key.big THEN
+    b := key.text.block; at := key.text.start; some := FALSE;   (* The sign - and the digits without zeros in front. *)
+    FOR i := 1 TO key.text.count DO
+      IF at = LEN(b.data) THEN b := b.next; at := 0 END;
+      digit := DigitOf(b.data[at], 10); some := some OR (digit > 0);
+      IF some OR (b.data[at] = ORD("-")) THEN Keep(p, b.data[at]) END;
+      INC(at)
+    END
+  ELSIF (key.kind = Float) & (key.number = NegativeZero) THEN KeepField(p, 0, 8)   (* LIMITS.md#layout-of-a-node *)
+  ELSE KeepField(p, key.number, 8) END   (* LIMITS.md#layout-of-a-node *)
+RETURN c
+END Canonical;
+
+(* An << without quotes and tag. *)
+PROCEDURE IsMergeSign(key: Node): BOOLEAN;
+RETURN key.plain & (key.kind = String) & Same(BytesOf(key.text), "<<")   (* LIMITS.md#fixed-by-the-standard *)
+END IsMergeSign;
+
+(* The child of parent that key names, new. For a merge key it is parent.merge. *)
+PROCEDURE AddKeyed(VAR p: Parser; parent, key: Node): Node;
+VAR n: Node; other: Branch; canonical: Chunk; merges: BOOLEAN;
+BEGIN
+  canonical := NIL; merges := (p.status = Ok) & p.limits.mergeKeys & IsMergeSign(key);
+  IF (p.status = Ok) & merges THEN
+    IF parent.merge # NIL THEN p.clash := parent.merge; Fail(p, Duplicate, Twice, key.start) END
+  ELSIF p.status = Ok THEN
+    IF key.kind <= Array THEN Fail(p, Unsupported, ComplexKey, key.start)
+    ELSIF IsMergeSign(key) THEN Fail(p, Unsupported, MergeKey, key.start)
+    ELSIF key.big & ~IsDecimal(BytesOf(key.text)) THEN Fail(p, Unsupported, BigKey, key.start)
+    ELSE
+      other := Find(parent.names, key.text);
+      IF other # NIL THEN
+        p.clash := other.node;
+        IF other.node.keyKind = key.kind THEN Fail(p, Duplicate, Twice, key.start)
+        ELSE Fail(p, Unsupported, SameText, key.start) END
+      ELSIF key.kind # String THEN
+        canonical := Canonical(p, key); other := Find(parent.typed, canonical);
+        IF other # NIL THEN p.clash := other.node; Fail(p, Duplicate, Twice, key.start) END
+      END
+    END
+  END;
+  n := NIL;
+  IF p.status = Ok THEN IF merges THEN n := NewEntry(p, parent, key.start) ELSE n := Add(p, parent, key.start) END END;
+  IF (n # NIL) & merges THEN n.key := key.text; n.merges := TRUE; parent.merge := n
+  ELSIF n # NIL THEN
+    n.key := key.text; n.keyKind := key.kind; n.value := canonical;
+    AddBranch(p, parent.names, key.text, NIL, n, key.start);
+    IF key.kind # String THEN AddBranch(p, parent.typed, canonical, NIL, n, key.start) END
+  END
+RETURN n
+END AddKeyed;
+
+(* Frees everything, the newest first whatever it is. In another order the
+   runtime needs a time for each block that grows with the number of blocks. *)
+PROCEDURE Release(VAR p: Parser);
+VAR n: Node; b: Branch; c: Chunk; block: Block; i: INTEGER;
+BEGIN
+  FOR i := p.made TO 1 BY -1 DO
+    IF (p.newest # NIL) & (p.newest.serial = i) THEN n := p.newest; p.newest := n.older; FREE(n)
+    ELSIF (p.branches # NIL) & (p.branches.serial = i) THEN b := p.branches; p.branches := b.older; FREE(b)
+    ELSIF (p.blocks # NIL) & (p.blocks.serial = i) THEN block := p.blocks; p.blocks := block.older; FREE(block)
+    ELSE c := p.chunks; p.chunks := c.older; FREE(c) END
+  END;
+  p.root := NIL; p.clash := NIL; p.anchors := NIL; p.handles := NIL; p.made := 0; p.used := 0
+END Release;
+
+(* ---- Anchors and aliases ---- *)
+
+(* From here on name means n. It may have meant another node before. *)
+PROCEDURE Register(VAR p: Parser; name: Chunk; n: Node; at: INTEGER);
+VAR b: Branch;
+BEGIN
+  b := Find(p.anchors, name);
+  IF b = NIL THEN AddBranch(p, p.anchors, name, NIL, n, at); b := Find(p.anchors, name) ELSE b.node := n END;
+  n.anchor := b
+END Register;
+
+(* A last child of parent for the copy of child, with its key and its place. *)
+PROCEDURE NewCopy(VAR p: Parser; child, parent: Node; at: INTEGER): Node;
+VAR n: Node;
+BEGIN
+  n := New(p, parent, at);
+  IF n # NIL THEN
+    Attach(parent, n); n.line := child.line; n.column := child.column; n.start := child.start;
+    n.key := child.key; n.keyKind := child.keyKind; n.value := child.value;
+    IF n.key # NIL THEN AddBranch(p, parent.names, n.key, NIL, n, at) END
+  END
+RETURN n
+END NewCopy;
+
+(* Make n the same value as source. *)
+PROCEDURE Copy(VAR p: Parser; source, n: Node; at: INTEGER);
+VAR child, new: Node;
+BEGIN
+  IF source.refers # NIL THEN source := source.refers END;
+  n.kind := source.kind; n.big := source.big; n.number := source.number; n.text := source.text;
+  child := source.first;
+  WHILE (child # NIL) & (p.status = Ok) DO
+    new := NewCopy(p, child, n, at); IF new # NIL THEN Copy(p, child, new, at) END;
+    child := child.next
+  END;
+  Complete(n)
+END Copy;
+
+(* n is the alias *name at that place. Everything it adds is counted before any
+   of it is made. Below << it only refers to the value, see Merge.ob. *)
+PROCEDURE Expand(VAR p: Parser; name: Chunk; n: Node; at: INTEGER);
+VAR b: Branch; source: Node;
+BEGIN
+  b := Find(p.anchors, name);
+  IF p.status # Ok THEN
+  ELSIF b = NIL THEN
+    IF p.src[at + name.count] = ORD(":") THEN Fail(p, Syntax, AliasColon, at + name.count) ELSE Fail(p, Syntax, NoAnchor, at) END
+  ELSIF b.node.open THEN Fail(p, Unsupported, Cycle, at)
+  ELSE
+    source := b.node;
+    IF n.merges OR (n.parent # NIL) & n.parent.merges & (n.parent.kind = Array) THEN
+      IF p.limits.aliased = 0 THEN Fail(p, TooLarge, ManyAliased, at) END;
+      n.refers := source; n.kind := source.kind; n.big := source.big; n.number := source.number; n.text := source.text; Complete(n)
+    ELSIF p.aliased + source.size > p.limits.aliased THEN Fail(p, TooLarge, ManyAliased, at)
+    ELSIF p.aliasedBytes + source.bytes > p.limits.aliasedBytes THEN Fail(p, TooLarge, ManyAliasBytes, at)
+    ELSIF p.entries + source.size - 1 > p.limits.entries THEN Fail(p, TooLarge, ManyEntries, at)
+    ELSIF n.depth + source.height > p.limits.depth THEN Fail(p, TooLarge, TooDeep, at)
+    ELSE INC(p.aliased, source.size); INC(p.aliasedBytes, source.bytes); INC(p.entries, source.size - 1); Copy(p, source, n, at) END
+  END
+END Expand;
+
+(* ---- From the tree to a Value ---- *)
+
+PROCEDURE PutPlace(VAR g: Gather; n: Node);
+VAR place: INTEGER;
+BEGIN place := 0; IF n # NIL THEN place := n.place END; PutField(g, place, 4)   (* LIMITS.md#layout-of-a-node *)
+END PutPlace;
+
+PROCEDURE PutBranch(VAR g: Gather; b: Branch);
+BEGIN IF b = NIL THEN PutField(g, 0, 4) ELSE PutPlace(g, b.node) END   (* LIMITS.md#layout-of-a-node *)
+END PutBranch;
+
+(* Where the bytes are and how many. The first use writes them down. *)
+PROCEDURE PutChunk(VAR nodes, text: Gather; VAR used: INTEGER; c: Chunk);
+BEGIN
+  IF c = NIL THEN PutField(nodes, 0, 8)   (* LIMITS.md#layout-of-a-node *)
+  ELSE
+    IF ~c.placed THEN c.placed := TRUE; c.place := used; PutStored(text, c); INC(used, c.count) END;
+    PutField(nodes, c.place, 4); PutField(nodes, c.count, 4)   (* LIMITS.md#layout-of-a-node *)
+  END
+END PutChunk;
+
+(* Number the nodes level by level, so that children get neighbouring places,
+   and write each one down once its children have theirs. *)
+PROCEDURE Freeze(root: Node; VAR v: Value);
+VAR nodes, text: Gather; n, child, tail: Node; b: Branch; places, used: INTEGER;
+BEGIN
+  n := root; tail := root; places := 1; used := 0;
+  WHILE n # NIL DO
+    child := n.first;
+    WHILE child # NIL DO
+      child.place := places; INC(places); tail.queue := child; tail := child; child := child.next
+    END;
+    PutField(nodes, n.kind + Big * ORD(n.big) + KeyKind * n.keyKind, 4); PutPlace(nodes, n.parent);   (* LIMITS.md#layout-of-a-node *)
+    PutField(nodes, n.line, 4); PutField(nodes, n.column, 4); PutChunk(nodes, text, used, n.key);   (* LIMITS.md#layout-of-a-node *)
+    b := NIL; IF n.key # NIL THEN b := Find(n.parent.names, n.key) END;
+    IF b = NIL THEN PutField(nodes, 0, 8) ELSE PutBranch(nodes, b.left); PutBranch(nodes, b.right) END;   (* LIMITS.md#layout-of-a-node *)
+    IF n.kind <= Array THEN PutPlace(nodes, n.first); PutField(nodes, n.count, 4)   (* LIMITS.md#layout-of-a-node *)
+    ELSE PutChunk(nodes, text, used, n.text) END;
+    PutBranch(nodes, n.names); PutField(nodes, n.number, 8);   (* LIMITS.md#layout-of-a-node *)
+    n := n.queue
+  END;
+  v.nodes := Gathered(nodes); v.text := Gathered(text); v.at := 0
+END Freeze;
+END YAML.

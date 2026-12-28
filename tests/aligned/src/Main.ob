@@ -1,0 +1,164 @@
+(* The calls that YAML shares with TOML and CBOR.Document, so that a program can
+   move from one to another. *)
+MODULE Main;
+IMPORT D := YAML, Console := IO.Console, Files := IO.Files, IO, Text;
+
+PROCEDURE ParsedAs(text: STRING; VAR doc: D.Value): BOOLEAN;
+VAR err: D.Error;
+RETURN D.Parse(text, doc, err) = D.Ok
+END ParsedAs;
+
+(* The status and what is in the document now. *)
+PROCEDURE Is(status, want: INTEGER; doc: D.Value; text: STRING);
+VAR wanted: D.Value; b: D.Builder; again: D.Value; lines: STRING; err: D.Error;
+
+  PROCEDURE Same(v, w: D.Value): BOOLEAN;
+  VAR i, k: INTEGER; item, other: D.Value; same: BOOLEAN; s, t: STRING;
+  BEGIN
+    same := (D.Kind(v) = D.Kind(w)) & (D.Count(v) = D.Count(w)); i := 0; k := 0;
+    IF same & (D.Kind(v) > D.Array) THEN same := (D.GetSource(v, "", s) = D.Ok) & (D.GetSource(w, "", t) = D.Ok) & (s = t) END;
+    WHILE same & D.Next(v, i, item) DO
+      (* By key: TOML writes the values of a table before its tables. *)
+      IF D.Kind(v) = D.Map THEN same := (D.Get(w, D.Quote(D.Key(item)), other) = D.Ok) & Same(item, other)
+      ELSE same := D.Next(w, k, other) & Same(item, other) END
+    END
+  RETURN same
+  END Same;
+
+  (* A line for each value: its path, kind and source. *)
+  PROCEDURE List(v: D.Value);
+  VAR i: INTEGER; item: D.Value; s: STRING;
+  BEGIN
+    i := 0; s := ""; IF D.Kind(v) > D.Array THEN ASSERT(D.GetSource(v, "", s) = D.Ok) END;
+    lines := lines + (D.Path(v) + "=" + Text.FromInt(D.Kind(v)) + s + ";");
+    WHILE D.Next(v, i, item) DO List(item) END
+  END List;
+
+BEGIN
+  List(doc);
+  IF (status # want) OR (lines # text) THEN ASSERT(Console.ErrorLine(Text.FromInt(status) + " " + lines + "\n" + text) = 0) END;
+  ASSERT((status = want) & (lines = text));
+  (* It reads back the same from all that is written of it. *)
+  IF D.Kind(doc) = D.Map THEN
+    D.AddValue(b, doc); ASSERT(D.FinishValue(b, again, err) = D.Ok); ASSERT(Same(doc, again));
+    ASSERT(ParsedAs(D.Format(doc), wanted) & Same(doc, wanted));
+    ASSERT(ParsedAs(D.FormatIndented(doc, 4), wanted) & Same(doc, wanted));
+    ASSERT(D.FormatBytes(doc, 3) = Text.Encode(D.FormatIndented(doc, 3)))
+  END
+END Is;
+
+PROCEDURE Reading;
+VAR doc, item: D.Value; b: D.Builder; err: D.Error; n: INTEGER; x: REAL; s: STRING; t: BOOLEAN;
+BEGIN
+  D.BeginMap(b);
+    D.PutInt(b, "n", 7); D.PutReal(b, "x", 0.5); D.PutBool(b, "t", TRUE); D.PutText(b, "s", "a"); D.PutNumber(b, "digits", "1.10");
+    D.PutInt(b, "large", 9007199254740993);
+  D.EndMap(b);
+  ASSERT(D.FinishValue(b, doc, err) = D.Ok);
+  ASSERT((D.IntOr(doc, "n", 1) = 7) & (D.IntOr(doc, "none", 1) = 1) & (D.IntOr(doc, "s", 1) = 1));
+  ASSERT((D.RealOr(doc, "x", 1.0) = 0.5) & (D.RealOr(doc, "none", 1.0) = 1.0) & (D.RealOr(doc, "s", 1.0) = 1.0) & (D.RealOr(doc, "n", 1.0) = 7.0));
+  ASSERT(D.BoolOr(doc, "t", FALSE) & D.BoolOr(doc, "none", TRUE) & ~D.BoolOr(doc, "n", FALSE));
+  ASSERT((D.TextOr(doc, "s", "b") = "a") & (D.TextOr(doc, "none", "b") = "b") & (D.TextOr(doc, "n", "b") = "b"));
+  ASSERT((D.GetReal(doc, "large", x) = D.Ok) & (x = 9007199254740992.0));
+  ASSERT((D.GetSource(doc, "digits", s) = D.Ok) & (s = "1.10") & (D.GetReal(doc, "digits", x) = D.Ok) & (x = 1.1));
+  n := 3; x := 3.0; s := "kept"; t := TRUE;
+  ASSERT((D.GetInt(doc, "s", n) = D.WrongType) & (D.GetReal(doc, "t", x) = D.WrongType) & (D.GetText(doc, "n", s) = D.WrongType) & (D.GetBool(doc, "s", t) = D.WrongType));
+  ASSERT((D.GetInt(doc, "none", n) = D.Missing) & (D.Get(doc, "n.m", item) = D.WrongType) & (D.GetInt(doc, "a b", n) = D.InvalidPath));
+  ASSERT((n = 3) & (x = 3.0) & (s = "kept") & t & (D.Kind(item) = D.None))
+END Reading;
+
+PROCEDURE Changing;
+VAR doc, old, part, none: D.Value;
+BEGIN
+  Is(D.SetInt(doc, "server.port", 9000), D.Ok, doc, "=1;server=1;server.port=49000;"); old := doc;
+  Is(D.SetText(doc, "server.names[0]", "é \"\n"), D.Ok, doc, "=1;server=1;server.port=49000;server.names=2;server.names[0]=3é \"\n;");
+  Is(D.SetBool(doc, "server.names[1]", FALSE), D.Ok, doc, "=1;server=1;server.port=49000;server.names=2;server.names[0]=3é \"\n;server.names[1]=6false;");
+  Is(D.SetReal(doc, "server.names[0]", -0.25), D.Ok, doc, "=1;server=1;server.port=49000;server.names=2;server.names[0]=5-0.25;server.names[1]=6false;");
+  Is(D.Remove(doc, "server.names[0]"), D.Ok, doc, "=1;server=1;server.port=49000;server.names=2;server.names[0]=6false;");
+  Is(D.Remove(doc, "server.port"), D.Ok, doc, "=1;server=1;server.names=2;server.names[0]=6false;");
+  Is(D.Ok, D.Ok, old, "=1;server=1;server.port=49000;");
+  Is(D.SetInt(doc, "server.'a.b'", 1), D.Ok, doc, "=1;server=1;server.names=2;server.names[0]=6false;server.\"a.b\"=41;");
+  (* A part of a document, and a document inside itself. *)
+  ASSERT(D.Get(doc, "server.names", part) = D.Ok); Is(D.Set(old, "copy", part), D.Ok, old, "=1;server=1;server.port=49000;copy=2;copy[0]=6false;");
+  Is(D.Set(old, "server", old), D.Ok, old, "=1;server=1;server.server=1;server.server.port=49000;server.copy=2;server.copy[0]=6false;copy=2;copy[0]=6false;");
+  Is(D.SetInt(part, "[1]", 2), D.Ok, part, "=2;[0]=6false;[1]=42;");
+  (* Tables in an array. *)
+  Is(D.SetInt(old, "server.copy", 1), D.Ok, old, "=1;server=1;server.server=1;server.server.port=49000;server.copy=41;copy=2;copy[0]=6false;");
+  Is(D.Remove(old, "server"), D.Ok, old, "=1;copy=2;copy[0]=6false;"); Is(D.Remove(old, "copy[0]"), D.Ok, old, "=1;copy=2;");
+  Is(D.SetInt(old, "copy[0].x", 1), D.Ok, old, "=1;copy=2;copy[0]=1;copy[0].x=41;"); Is(D.SetInt(old, "copy[1].x.y", 2), D.Ok, old, "=1;copy=2;copy[0]=1;copy[0].x=41;copy[1]=1;copy[1].x=1;copy[1].x.y=42;");
+  (* A failure changes nothing. *)
+  Is(D.SetInt(old, "copy[3]", 1), D.Missing, old, "=1;copy=2;copy[0]=1;copy[0].x=41;copy[1]=1;copy[1].x=1;copy[1].x.y=42;");
+  Is(D.SetInt(old, "new.deep[1]", 1), D.Missing, old, "=1;copy=2;copy[0]=1;copy[0].x=41;copy[1]=1;copy[1].x=1;copy[1].x.y=42;");
+  Is(D.SetInt(old, "copy[0].x.y", 1), D.WrongType, old, "=1;copy=2;copy[0]=1;copy[0].x=41;copy[1]=1;copy[1].x=1;copy[1].x.y=42;");
+  Is(D.SetInt(old, "copy.x", 1), D.WrongType, old, "=1;copy=2;copy[0]=1;copy[0].x=41;copy[1]=1;copy[1].x=1;copy[1].x.y=42;");
+  Is(D.SetInt(old, "new.", 1), D.InvalidPath, old, "=1;copy=2;copy[0]=1;copy[0].x=41;copy[1]=1;copy[1].x=1;copy[1].x.y=42;");
+  Is(D.Remove(old, "copy[2]"), D.Missing, old, "=1;copy=2;copy[0]=1;copy[0].x=41;copy[1]=1;copy[1].x=1;copy[1].x.y=42;");
+  Is(D.Set(old, "copy", none), D.InvalidState, old, "=1;copy=2;copy[0]=1;copy[0].x=41;copy[1]=1;copy[1].x=1;copy[1].x.y=42;");
+  (* The place of what stays, and none for what is new. *)
+  ASSERT(D.Remove(old, "") = D.Ok); ASSERT((D.Kind(old) = D.None) & (D.Remove(old, "") = D.Missing) & (D.Remove(old, "a") = D.Missing));
+  ASSERT(D.Get(doc, "server", part) = D.Ok); ASSERT((D.Line(part) = 0) & (D.Column(part) = 0))
+END Changing;
+
+PROCEDURE Building;
+VAR b: D.Builder; err: D.Error; doc, part, none: D.Value; s: STRING;
+
+  PROCEDURE Fails(status: INTEGER);
+  BEGIN s := "kept"; ASSERT(D.Finish(b, s, err) = status); ASSERT(s = "kept")
+  END Fails;
+
+BEGIN
+  D.BeginMap(b); D.AddKey(b, "a"); D.BeginArray(b); D.AddInt(b, 1); D.AddNumber(b, "1.10"); D.AddReal(b, 2.0); D.AddBool(b, TRUE); D.AddText(b, "x");
+  D.EndArray(b); D.PutValue(b, "b", doc); D.EndMap(b); Fails(D.InvalidState);
+  D.BeginMap(b); D.AddKey(b, "a"); D.BeginArray(b); D.AddInt(b, 1); D.AddNumber(b, "1.10"); D.AddText(b, "x"); D.EndArray(b); D.EndMap(b);
+  Is(D.FinishValue(b, doc, err), D.Ok, doc, "=1;a=2;a[0]=41;a[1]=51.10;a[2]=3x;"); ASSERT(D.Get(doc, "a", part) = D.Ok);
+  D.BeginMap(b); D.PutValue(b, "c", part); D.PutValue(b, "d", doc); D.EndMap(b);
+  Is(D.FinishValue(b, doc, err), D.Ok, doc, "=1;c=2;c[0]=41;c[1]=51.10;c[2]=3x;d=1;d.a=2;d.a[0]=41;d.a[1]=51.10;d.a[2]=3x;");
+  D.BeginMap(b); D.PutNumber(b, "a", "one"); D.EndMap(b); Fails(D.Syntax); D.BeginMap(b); D.PutNumber(b, "a", ""); D.EndMap(b); Fails(D.Syntax);
+  D.BeginMap(b); D.PutInt(b, "a", 1); D.PutInt(b, "a", 2); D.EndMap(b); Fails(D.Duplicate);
+  Fails(D.InvalidState); D.BeginMap(b); Fails(D.InvalidState); D.BeginMap(b); D.AddInt(b, 1); D.EndMap(b); Fails(D.InvalidState);
+  D.BeginMap(b); D.AddKey(b, "a"); D.EndMap(b); Fails(D.InvalidState); D.BeginMap(b); D.EndArray(b); Fails(D.InvalidState);
+  D.BeginMap(b); D.EndMap(b); D.BeginMap(b); D.EndMap(b); Fails(D.InvalidState);
+  D.BeginMap(b); D.Reset(b); D.BeginMap(b); D.EndMap(b); Is(D.FinishValue(b, none, err), D.Ok, none, "=1;")
+END Building;
+
+PROCEDURE Limits;
+VAR limits: D.Limits; doc: D.Value; err: D.Error; b: D.Builder; data: BYTES;
+BEGIN
+  D.BeginMap(b); D.PutText(b, "key", "éé"); D.EndMap(b); ASSERT(D.FinishValue(b, doc, err) = D.Ok); data := D.FormatBytes(doc, 0);
+  D.Defaults(limits); ASSERT((limits.bytes = 16777216) & (limits.depth = 100) & (limits.text = 16777216));
+  limits.text := 4; ASSERT(D.ParseBytesWithin(data, limits, doc, err) = D.Ok);
+  limits.text := 3; ASSERT(D.ParseBytesWithin(data, limits, doc, err) = D.TooLarge); ASSERT(Text.EndsWith(D.Explain(err), " or number is longer than the limit"));
+  limits.text := 2; ASSERT(D.ParseBytesWithin(data, limits, doc, err) = D.TooLarge); ASSERT(err.line = 1);
+  limits.text := -1; ASSERT(D.ParseBytesWithin(data, limits, doc, err) = D.InvalidRange); limits.text := D.MaxBytes + 1; ASSERT(D.ParseBytesWithin(data, limits, doc, err) = D.InvalidRange);
+  ASSERT(D.TextOr(doc, "key", "") = "éé")
+END Limits;
+
+PROCEDURE InFiles;
+VAR doc, back, none: D.Value; err: D.Error; limits: D.Limits; why: INTEGER; text: STRING; report: Files.Report;
+BEGIN
+  ASSERT(D.SetText(doc, "server.host", "localhost") = D.Ok);
+  ASSERT((D.SaveFile("aligned.txt", doc, err) = D.Ok) & (err.code = D.Ok) & (err.name = "aligned.txt"));
+  ASSERT(Files.ReadText("aligned.txt", 1000, text, report) = IO.Ok); ASSERT(Text.EndsWith(text, "\n") & ~Text.EndsWith(text, "\n\n"));
+  ASSERT(D.LoadFile("aligned.txt", back, err) = D.Ok); ASSERT(D.TextOr(back, "server.host", "") = "localhost");
+  D.Defaults(limits); limits.bytes := 3; ASSERT(D.LoadFileWithin("aligned.txt", limits, back, err) = D.TooLarge);
+  ASSERT(D.SaveFile("aligned.txt", none, err) = D.InvalidState); ASSERT(D.LoadFile("aligned.txt", back, err) = D.Ok);
+  ASSERT(D.SaveFile("no-folder/a", doc, err) = D.CannotWrite); ASSERT(D.Explain(err) = "no-folder/a: the folder does not exist");
+  ASSERT(D.SaveFile("a\0b", doc, err) = D.CannotWrite); ASSERT(D.Explain(err) = "a?b: this is not a valid file name");
+  ASSERT(D.SaveFile(".", doc, err) = D.CannotWrite);
+  ASSERT(D.LoadFile("no-file", back, err) = D.FileMissing); ASSERT(D.LoadFile(".", back, err) = D.CannotRead);
+  ASSERT(Files.Remove("aligned.txt", why) = IO.Ok)
+END InFiles;
+
+PROCEDURE Numbers;
+BEGIN
+  ASSERT((D.Ok = 0) & (D.Missing = 1) & (D.WrongType = 2) & (D.InvalidPath = 3) & (D.Syntax = 4) & (D.Duplicate = 5) & (D.InvalidUTF8 = 6));
+  ASSERT((D.Overflow = 7) & (D.TooLarge = 8) & (D.InvalidRange = 9) & (D.NoSpace = 10) & (D.FileMissing = 11) & (D.CannotRead = 12));
+  ASSERT((D.InvalidState = 15) & (D.CannotWrite = 17) & (D.MaxBytes = 1073741824) & (D.MaxDepth = 1000) & (D.MaxEntries = 10000000));
+  ASSERT((D.None = 0) & (D.Map = 1) & (D.Array = 2) & (D.String = 3) & (D.Integer = 4) & (D.Float = 5) & (D.Boolean = 6))
+END Numbers;
+
+PROCEDURE main(): INTEGER;
+BEGIN Reading; Changing; Building; Limits; InFiles; Numbers
+RETURN 0
+END main;
+END Main.

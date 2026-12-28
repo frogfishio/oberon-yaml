@@ -1,0 +1,637 @@
+MODULE Productions;
+(* The productions of YAML 1.2.2, chapters 5 to 9, as a text, and a procedure that
+   tries them in the order of the specification, with backtracking. Slow and
+   literal: it is there to compare @oberon/yaml with, and shares no idea of how to
+   parse with it. Numbers in brackets are those of the specification. *)
+
+(* How to read Rules. A rule has the parameters n, the indentation, and c, the
+   context, if it names them. A call without arguments hands on its own.
+     a / b          a, and then b      '-'       this text
+     a? a* a+       as usual           $n $s     gives a line feed, a blank
+     <map a >       a map made from what a gives; the same for the other kinds
+     {k: a }        a, where n is the number of blanks here, if it is above n
+     {m: a }        a after the blanks here, where n is n + 1 + their number
+     {short: a }    a, if it takes at most 1024 characters
+     #key           goes on only if c is one of a few contexts, see Holds
+     @start         is a procedure below, see Special                           *)
+CONST Rules = """
+indent(n) = @indent                                                       [63]
+indent-upto(n) = @indent-upto                                             [64] [65]
+in-line = @blanks / @start                                                [66]
+flow-prefix(n) = indent in-line?                                          [69]
+line-prefix(n,c) = #block indent / #flow flow-prefix                      [67] [68]
+empty(n,c) = ( line-prefix / indent-upto(n-1) ) @break $n / #loose #flow @blanks? @break $n    [70]
+folded(n,c) = @break empty+ / @break $s                                   [71] [73]
+flow-folded(n) = in-line? folded(n,fin) flow-prefix                       [74]
+comment-text = '#' @rest                                                  [75]
+b-comment = @break / @end                                                 [76]
+s-b-comment = ( in-line comment-text? )? b-comment                        [77]
+l-comment = in-line comment-text? b-comment                               [78]
+l-comments = l-comment*
+comments = ( s-b-comment / @start ) l-comments                            [79]
+separate(n,c) = #line in-line / #many separate-lines                      [80]
+separate-lines(n) = comments flow-prefix / in-line                        [81]
+props(n,c) = @tag ( separate anchor )? / anchor ( separate @tag )?        [96]
+anchor = '&' <anchor @name >                                              [101]
+
+alias = '*' <alias @name >                                                [104]
+nil = <plain >                                                            [105] [106]
+double(n,c) = '"' <double @double ( #many ( escaped / flow-folded ) double-rest / @blanks-too ) > '"'     [107] to [116]
+double-rest(n,c) = @some-double ( ( escaped / flow-folded ) double-rest / @blanks-too ) / @no-double ( @nothing / #loose escaped double-rest )
+escaped(n) = @blanks-too '\' @break empty(n,fin)* flow-prefix             [112]
+single(n,c) = ''' <single @single ( #many flow-folded single-rest / @blanks-too ) > '''         [117] to [125]
+single-rest(n,c) = @some-single ( flow-folded single-rest / @blanks-too ) / @no-single
+plain(n,c) = <plain @plain-first plain-more >                             [131]
+plain-more(n,c) = #folds flow-folded @plain-line plain-more / @nothing    [134] [135]
+flow-seq(n,c) = <seq '[' separate? flow-seq-entries(n,inner)? closing? ']' >                    [137]
+flow-seq-entries(n,c) = flow-seq-entry separate? ( ',' separate? flow-seq-entries? )?           [138]
+closing(n,c) = separate / #loose #many comments indent(n-1)
+flow-seq-entry(n,c) = flow-pair / flow-node                               [139]
+flow-map(n,c) = <map '{' separate? flow-map-entries(n,inner)? closing? '}' >                    [140]
+flow-map-entries(n,c) = flow-map-entry separate? ( ',' separate? flow-map-entries? )?           [141]
+flow-map-entry(n,c) = '?' separate flow-explicit / flow-implicit          [142]
+flow-explicit(n,c) = flow-implicit / <pair nil nil >                      [143]
+flow-implicit(n,c) = <pair flow-yaml-node ( separate? separate-value / nil ) > / <pair nil separate-value > / <pair flow-json-node ( separate? adjacent-value / nil ) >     [144] to [148]
+separate-value(n,c) = ':' @unsafe ( separate flow-node / nil )            [147]
+adjacent-value(n,c) = ':' ( separate? flow-node / nil )                   [149]
+flow-pair(n,c) = <map '?' separate flow-explicit / <pair yaml-key(fkey) separate-value > / <pair nil separate-value > / <pair json-key(fkey) adjacent-value > >            [150] to [153]
+yaml-key(c) = {short: flow-yaml-node(0,c) in-line? }                      [154]
+json-key(c) = {short: flow-json-node(0,c) in-line? }                      [155]
+json-content(n,c) = flow-seq / flow-map / single / double                 [157]
+flow-yaml-node(n,c) = alias / plain / <node props ( separate plain / nil ) >                    [159]
+flow-json-node(n,c) = <node ( props separate )? json-content >            [160]
+flow-content(n,c) = plain / json-content                                  [158]
+flow-node(n,c) = alias / flow-content / <node props ( separate flow-content / nil ) >           [161]
+
+text-content(n,c) = ( ( #folded diff-lines / #literal text-lines ) ( #strip @break / #open @break $n / @end ) )? chomped-empty     [165] [173] [182]
+text-line(n) = empty(n,in)* indent @text                                  [171]
+text-lines(n) = text-line ( @break $n text-line )*                        [172]
+chomped-empty(n,c) = #keep empty(n,in)* trail? / #let-go ( indent-upto @break )* trail?         [166] to [168]
+trail(n) = indent-upto(n-1) comment-text b-comment l-comments             [169]
+folded-text(n) = indent @no-blank @text                                   [175]
+spaced-text(n) = indent @a-blank @text                                    [177]
+diff-lines(n) = same-lines ( @break $n same-lines )*                      [181]
+same-lines(n) = empty(n,in)* ( folded-text ( folded(n,in) folded-text )* / spaced-text ( @break $n empty(n,in)* spaced-text )* )          [176] [178] to [180]
+block-seq(n) = <seq {k: ( indent seq-entry )+ } >                         [183]
+seq-entry(n) = '-' @apart block-indented(n,in)                            [184]
+block-indented(n,c) = {m: <seq seq-entry ( indent seq-entry )* > / <map map-entry ( indent map-entry )* > } / block-node / nil comments   [185] [186] [195]
+block-map(n) = <map {k: ( indent map-entry )+ } >                         [187]
+map-entry(n) = <pair '?' @apart block-indented(n,out) ( indent ':' @apart block-indented(n,out) / nil ) > / <pair ( json-key(key) / yaml-key(key) / nil ) ':' @apart ( block-node(n,out) / nil comments ) >     [188] to [194]
+block-node(n,c) = <node separate(n+1,c) ( props(n+1,c) separate(n+1,c) )? @block-text > / <node ( separate(n+1,c) props(n+1,c) )? comments ( #out block-seq(n-1) / #in block-seq / block-map ) > / separate(n+1,fout) flow-node(n+1,fout) comments     [196] to [201]
+bare = block-node(-1,in)                                                  [207]
+explicit = block-node(-1,in) / nil comments                               [208]
+"""::raw;
+
+  (* Contexts. That of a block text is Text + 2 * chomping + ORD(folded). *)
+  Out = 0; In = 1; Key = 2; FOut = 3; FIn = 4; FKey = 5; Text = 8; Clip = 0; Strip = 1; Keep = 2;
+
+  (* What an item of a rule is. *)
+  Call = 0; Then = 1; Else = 2; Star = 3; Literal = 4; Give = 5; Guard = 6; Special = 7; Make = 8; Deeper = 9; Compact = 10; Short = 11; Nothing = 12;
+
+  (* What came of it, a tree. A piece of text is the characters from a to b. *)
+  None* = 0; Join* = 1; Piece* = 2; Feed* = 3; Blank* = 4;
+  Tag* = 10; Anchor* = 11; Alias* = 12; Plain* = 13; Double* = 14; Single* = 15; Block* = 16; Seq* = 17; Map* = 18; Pair* = 19; Node* = 20;
+
+  Items = 1500; Most* = 4000; Results = 3000000; Trees = 3000000; Places = 1048576; Documents = 100;
+
+TYPE
+  Item = RECORD op, a, b, arg, n, c: INTEGER; name: STRING END;      (* n: 100 for its own, or below 50 to add, or 200 and more for the number itself *)
+  Rule = RECORD name: STRING; body: INTEGER; hasN, hasC: BOOLEAN END;
+  Tree = RECORD kind*, a*, b*: INTEGER END;
+  Result = RECORD end, tree, next: INTEGER END;
+  List = RECORD first, last: INTEGER END;
+  Place = RECORD run, item, pos, n, c, first: INTEGER END;
+
+VAR
+  items: ARRAY Items OF Item; itemCount: INTEGER;
+  rules: ARRAY 100 OF Rule; ruleCount: INTEGER;
+  text*: ARRAY Most OF INTEGER; size*, stop: INTEGER;       (* What is read ends at stop. *)
+  trees*: ARRAY Trees OF Tree; treeCount: INTEGER;
+  results: ARRAY Results OF Result; resultCount: INTEGER;
+  places: ARRAY Places OF Place; placeCount, run: INTEGER;
+  strict, full: BOOLEAN;                                    (* full: there was no room to go on. *)
+  directives*: ARRAY Documents, 8, 2 OF INTEGER;            (* From and to where, of each document. *)
+  directiveCount*, roots*: ARRAY Documents OF INTEGER;
+
+(* ---- Read the rules ---- *)
+
+PROCEDURE New(op, a, b: INTEGER): INTEGER;
+BEGIN
+  ASSERT(itemCount < Items); items[itemCount].op := op; items[itemCount].a := a; items[itemCount].b := b; INC(itemCount)
+RETURN itemCount - 1
+END New;
+
+PROCEDURE Part(s: STRING; from, end: INTEGER): STRING;
+VAR part: STRING;
+BEGIN WHILE from < end DO part := part + STR(s[from]); INC(from) END
+RETURN part
+END Part;
+
+PROCEDURE Kind(name: STRING): INTEGER;
+VAR kind: INTEGER;
+BEGIN
+  IF name = "anchor" THEN kind := Anchor ELSIF name = "alias" THEN kind := Alias ELSIF name = "plain" THEN kind := Plain
+  ELSIF name = "double" THEN kind := Double ELSIF name = "single" THEN kind := Single ELSIF name = "seq" THEN kind := Seq
+  ELSIF name = "map" THEN kind := Map ELSIF name = "pair" THEN kind := Pair ELSE ASSERT(name = "node"); kind := Node END
+RETURN kind
+END Kind;
+
+PROCEDURE Prepare;
+VAR at, i, k: INTEGER; lines, word: STRING;
+
+  (* The next word of the line, or "". What starts with [6 is no part of a rule. *)
+  PROCEDURE Next;
+  VAR from: INTEGER;
+  BEGIN
+    WHILE lines[at] = " " DO INC(at) END; from := at;
+    IF (lines[at] = "[") THEN WHILE lines[at] # "\n" DO INC(at) END; from := at END;
+    WHILE (lines[at] # " ") & (lines[at] # "\n") DO INC(at) END;
+    word := Part(lines, from, at)
+  END Next;
+
+  PROCEDURE Again(item: INTEGER; mark: CHAR): INTEGER;
+  VAR star: INTEGER;
+  BEGIN
+    IF mark = "?" THEN item := New(Else, item, New(Nothing, 0, 0))
+    ELSIF mark = "*" THEN item := New(Star, item, 0)
+    ELSIF mark = "+" THEN star := New(Star, item, 0); item := New(Then, item, star) END
+  RETURN item
+  END Again;
+
+  (* name, name(n-1), name(n,fin), name(key) *)
+  PROCEDURE Called(s: STRING): INTEGER;
+  VAR i, from, item, last: INTEGER; arg: STRING; mark: CHAR;
+  BEGIN
+    last := LEN(s); mark := " "; IF (s[last - 1] = "?") OR (s[last - 1] = "*") OR (s[last - 1] = "+") THEN DEC(last); mark := s[last] END;
+    i := 0; WHILE (i < last) & (s[i] # "(") DO INC(i) END;
+    item := New(Call, 0, 0); items[item].name := Part(s, 0, i); items[item].n := 100; items[item].c := -1;
+    WHILE i < last - 1 DO
+      INC(i); from := i; WHILE (s[i] # ",") & (s[i] # ")") DO INC(i) END; arg := Part(s, from, i);
+      IF arg = "n-1" THEN items[item].n := -1 ELSIF arg = "n+1" THEN items[item].n := 1 ELSIF arg = "n" THEN items[item].n := 0
+      ELSIF arg = "0" THEN items[item].n := 200 ELSIF arg = "-1" THEN items[item].n := 199
+      ELSIF arg = "out" THEN items[item].c := Out ELSIF arg = "in" THEN items[item].c := In ELSIF arg = "key" THEN items[item].c := Key
+      ELSIF arg = "fout" THEN items[item].c := FOut ELSIF arg = "fin" THEN items[item].c := FIn ELSIF arg = "fkey" THEN items[item].c := FKey
+      ELSIF arg = "inner" THEN items[item].c := -2 ELSE ASSERT(arg = "c") END
+    END
+  RETURN Again(item, mark)
+  END Called;
+
+  PROCEDURE Choice(): INTEGER;
+  VAR all, one, item, kind: INTEGER; open: BOOLEAN; mark: CHAR;
+  BEGIN
+    one := -1; open := TRUE;
+    WHILE open & (word # "") & (word # "/") & (word[0] # ")") & (word # ">") & (word # "}") DO
+      mark := word[0];
+      IF mark = "'" THEN item := New(Literal, 0, 0); items[item].name := Part(word, 1, LEN(word) - 1)
+      ELSIF mark = "$" THEN IF word = "$n" THEN item := New(Give, Feed, 0) ELSE item := New(Give, Blank, 0) END
+      ELSIF mark = "#" THEN item := New(Guard, 0, 0); items[item].name := word
+      ELSIF mark = "@" THEN
+        item := LEN(word); IF word[item - 1] = "?" THEN DEC(item) END; kind := item;
+        item := New(Special, 0, 0); items[item].name := Part(word, 0, kind); IF kind < LEN(word) THEN item := Again(item, "?") END
+      ELSIF (word = "(") OR (mark = "<") OR (mark = "{") THEN
+        IF mark = "<" THEN kind := New(Make, 0, Kind(Part(word, 1, LEN(word))))
+        ELSIF word = "{k:" THEN kind := New(Deeper, 0, 0) ELSIF word = "{m:" THEN kind := New(Compact, 0, 0) ELSIF mark = "{" THEN kind := New(Short, 0, 0) ELSE kind := -1 END;
+        Next; item := Choice(); ASSERT(word # "");
+        IF kind >= 0 THEN items[kind].a := item; item := kind ELSIF LEN(word) > 1 THEN item := Again(item, word[1]) END
+      ELSE item := Called(word) END;
+      IF one < 0 THEN one := item ELSE one := New(Then, one, item) END;
+      Next
+    END;
+    IF one < 0 THEN one := New(Nothing, 0, 0) END;
+    all := one; IF word = "/" THEN Next; all := New(Else, one, Choice()) END
+  RETURN all
+  END Choice;
+
+BEGIN
+  lines := Rules + "\n"; at := 0;
+  WHILE at < LEN(lines) DO
+    Next;
+    IF word # "" THEN
+      i := 0; WHILE (i < LEN(word)) & (word[i] # "(") DO INC(i) END;
+      rules[ruleCount].name := Part(word, 0, i);
+      rules[ruleCount].hasN := (i < LEN(word)) & (word[i + 1] = "n"); rules[ruleCount].hasC := (i < LEN(word)) & (word[LEN(word) - 2] = "c");
+      Next; ASSERT(word = "="); Next; rules[ruleCount].body := Choice(); ASSERT(word = ""); INC(ruleCount)
+    END;
+    INC(at)
+  END;
+  FOR i := 0 TO itemCount - 1 DO
+    IF items[i].op = Call THEN
+      items[i].a := -1; FOR k := 0 TO ruleCount - 1 DO IF rules[k].name = items[i].name THEN items[i].a := k END END;
+      ASSERT(items[i].a >= 0)
+    END
+  END
+END Prepare;
+
+(* ---- Characters ---- *)
+
+PROCEDURE Ch(pos: INTEGER): INTEGER;
+VAR c: INTEGER;
+BEGIN c := -1; IF (pos >= 0) & (pos < stop) THEN c := text[pos] END
+RETURN c
+END Ch;
+
+PROCEDURE IsBreak(c: INTEGER): BOOLEAN;
+RETURN (c = 10) OR (c = 13)
+END IsBreak;
+
+PROCEDURE IsBlank(c: INTEGER): BOOLEAN;
+RETURN (c = 32) OR (c = 9)
+END IsBlank;
+
+PROCEDURE Among(c: INTEGER; set: STRING): BOOLEAN;
+VAR i: INTEGER; found: BOOLEAN;
+BEGIN found := FALSE; FOR i := 0 TO LEN(set) - 1 DO found := found OR (ORD(set[i]) = c) END
+RETURN found
+END Among;
+
+(* [27]: printable [1], and neither a line end nor a byte order mark. *)
+PROCEDURE NonBreak*(c: INTEGER): BOOLEAN;
+RETURN (c = 9) OR (c = 85H) OR (c >= 32) & (c <= 126) OR (c >= 0A0H) & (c <= 0D7FFH) OR (c >= 0E000H) & (c <= 0FFFDH) & (c # 0FEFFH) OR (c >= 10000H)
+END NonBreak;
+
+(* [34] *)
+PROCEDURE NonSpace(c: INTEGER): BOOLEAN;
+RETURN NonBreak(c) & ~IsBlank(c)
+END NonSpace;
+
+(* [38] *)
+PROCEDURE IsWord*(c: INTEGER): BOOLEAN;
+RETURN (c >= 48) & (c <= 57) OR (c >= 65) & (c <= 90) OR (c >= 97) & (c <= 122) OR (c = 45)
+END IsWord;
+
+PROCEDURE IsHex*(c: INTEGER): BOOLEAN;
+RETURN (c >= 48) & (c <= 57) OR (c >= 65) & (c <= 70) OR (c >= 97) & (c <= 102)
+END IsHex;
+
+PROCEDURE IsFlow(c: INTEGER): BOOLEAN;
+RETURN Among(c, ",[]{}")
+END IsFlow;
+
+(* [127] *)
+PROCEDURE Safe(context, c: INTEGER): BOOLEAN;
+RETURN NonSpace(c) & ((context = FOut) OR (context = Key) OR ~IsFlow(c))
+END Safe;
+
+(* The end of the characters of a URI [39], or of a tag [40]. *)
+PROCEDURE Uri*(pos: INTEGER; tag: BOOLEAN): INTEGER;
+VAR open: BOOLEAN; c: INTEGER;
+BEGIN
+  open := TRUE;
+  WHILE open DO
+    c := Ch(pos);
+    IF (c = ORD("%")) & IsHex(Ch(pos + 1)) & IsHex(Ch(pos + 2)) THEN INC(pos, 3)
+    ELSIF (IsWord(c) OR Among(c, "#;/?:@&=+$,_.!~*'()[]")) & ~(tag & ((c = ORD("!")) OR IsFlow(c))) THEN INC(pos)
+    ELSE open := FALSE END
+  END
+RETURN pos
+END Uri;
+
+(* The value of so many hexadecimal digits, or -1. *)
+PROCEDURE Hex*(pos, count: INTEGER): INTEGER;
+VAR n, i, c: INTEGER;
+BEGIN
+  n := 0;
+  FOR i := pos TO pos + count - 1 DO
+    c := Ch(i); IF ~IsHex(c) THEN n := -1 ELSIF n >= 0 THEN IF c < 58 THEN n := 16 * n + c - 48 ELSE n := 16 * n + c MOD 32 + 9 END END
+  END
+RETURN n
+END Hex;
+
+(* ---- Results ---- *)
+
+PROCEDURE Plant(kind, a, b: INTEGER): INTEGER;
+VAR t: INTEGER;
+BEGIN
+  t := 0;
+  IF treeCount = Trees THEN full := TRUE ELSE t := treeCount; trees[t].kind := kind; trees[t].a := a; trees[t].b := b; INC(treeCount) END
+RETURN t
+END Plant;
+
+PROCEDURE Joined(a, b: INTEGER): INTEGER;
+BEGIN IF a = 0 THEN a := b ELSIF b # 0 THEN a := Plant(Join, a, b) END
+RETURN a
+END Joined;
+
+(* The first one for each end counts. *)
+PROCEDURE Add(VAR list: List; end, tree: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  i := list.first; WHILE (i # 0) & (results[i].end # end) DO i := results[i].next END;
+  IF i = 0 THEN
+    IF resultCount = Results THEN full := TRUE
+    ELSE
+      i := resultCount; INC(resultCount); results[i].end := end; results[i].tree := tree; results[i].next := 0;
+      IF list.first = 0 THEN list.first := i ELSE results[list.last].next := i END; list.last := i
+    END
+  END
+END Add;
+
+PROCEDURE Holds(guard: STRING; c: INTEGER): BOOLEAN;
+VAR holds: BOOLEAN;
+BEGIN
+  IF guard = "#loose" THEN holds := ~strict
+  ELSIF guard = "#block" THEN holds := (c = Out) OR (c = In) ELSIF guard = "#flow" THEN holds := (c # Out) & (c # In)
+  ELSIF guard = "#line" THEN holds := (c = Key) OR (c = FKey) ELSIF guard = "#many" THEN holds := (c # Key) & (c # FKey)
+  ELSIF guard = "#folds" THEN holds := (c = FOut) OR (c = FIn) ELSIF guard = "#out" THEN holds := c = Out ELSIF guard = "#in" THEN holds := c = In
+  ELSIF guard = "#folded" THEN holds := ODD(c) ELSIF guard = "#literal" THEN holds := ~ODD(c)
+  ELSIF guard = "#strip" THEN holds := (c - Text) DIV 2 = Strip ELSIF guard = "#open" THEN holds := (c - Text) DIV 2 # Strip
+  ELSIF guard = "#keep" THEN holds := (c - Text) DIV 2 = Keep ELSE ASSERT(guard = "#let-go"); holds := (c - Text) DIV 2 # Keep END
+RETURN holds
+END Holds;
+
+(* The end of one character of a quoted text [107] [118], or -1. *)
+PROCEDURE Quoted(pos: INTEGER; double: BOOLEAN): INTEGER;
+VAR c, e, n, o, low, end: INTEGER;
+BEGIN
+  c := Ch(pos); end := -1;
+  IF ~double & (c = ORD("'")) THEN IF Ch(pos + 1) = ORD("'") THEN end := pos + 2 END
+  ELSIF double & (c = ORD("\"")) THEN
+  ELSIF double & (c = ORD("\\")) THEN
+    e := Ch(pos + 1);
+    IF Among(e, "0abt\tnvfre \"/\\N_LP") THEN end := pos + 2
+    ELSIF Among(e, "xuU") THEN
+      n := 2; IF e = ORD("u") THEN n := 4 ELSIF e = ORD("U") THEN n := 8 END;
+      o := Hex(pos + 2, n); IF (o >= 0) & (o <= 10FFFFH) & ((o < 0D800H) OR (o > 0DFFFH)) THEN end := pos + 2 + n END;
+      IF ~strict & (n = 4) & (o >= 0D800H) & (o < 0DC00H) & (Ch(pos + 6) = ORD("\\")) & (Ch(pos + 7) = ORD("u")) THEN
+        low := Hex(pos + 8, 4); IF (low >= 0DC00H) & (low <= 0DFFFH) THEN end := pos + 12 END
+      END
+    END
+  ELSIF (c = 9) OR (c >= 32) THEN end := pos + 1 END                       (* [2] *)
+RETURN end
+END Quoted;
+
+(* As many of them as possible, up to the last one that is no blank. [114] [123] *)
+PROCEDURE QuotedLine(pos: INTEGER; double: BOOLEAN): INTEGER;
+VAR end, next: INTEGER;
+BEGIN
+  end := pos; next := Quoted(pos, double);
+  WHILE next >= 0 DO IF ~IsBlank(Ch(pos)) THEN end := next END; pos := next; next := Quoted(pos, double) END
+RETURN end
+END QuotedLine;
+
+(* ( s-white* ns-plain-char(c) )*, as many as possible. [132] *)
+PROCEDURE PlainLine(pos, c: INTEGER): INTEGER;
+VAR end, x: INTEGER; open: BOOLEAN;
+BEGIN
+  end := pos; open := pos < stop;
+  WHILE open DO
+    x := Ch(pos);
+    IF IsBlank(x) THEN INC(pos)
+    ELSE
+      IF x = ORD(":") THEN open := Safe(c, Ch(pos + 1)) ELSIF x = ORD("#") THEN open := NonSpace(Ch(pos - 1)) ELSE open := Safe(c, x) END;
+      IF open THEN INC(pos); end := pos END
+    END;
+    open := open & (pos < stop)
+  END
+RETURN end
+END PlainLine;
+
+PROCEDURE BreakEnd(pos: INTEGER): INTEGER;
+RETURN pos + 1 + ORD((Ch(pos) = 13) & (Ch(pos + 1) = 10))
+END BreakEnd;
+
+PROCEDURE RuleNamed(name: STRING): INTEGER;
+VAR k, found: INTEGER;
+BEGIN found := -1; FOR k := 0 TO ruleCount - 1 DO IF rules[k].name = name THEN found := k END END; ASSERT(found >= 0)
+RETURN found
+END RuleNamed;
+
+(* The list of ends that item has from pos, the preferred one first. *)
+PROCEDURE Try(item, pos, n, c: INTEGER): INTEGER;
+VAR list: List; op, r, s, k, h, from: INTEGER; name: STRING; kept: BOOLEAN;
+
+  (* [162]: the header, then the text that it announces. *)
+  PROCEDURE BlockText;
+  VAR p, q, digit, chomp, folded, longest, k, r, t, rest: INTEGER;
+  BEGIN
+    IF (Ch(pos) = ORD("|")) OR (Ch(pos) = ORD(">")) THEN
+      folded := ORD(Ch(pos) = ORD(">")); p := pos + 1; digit := 0; chomp := Clip;
+      FOR k := 1 TO 2 DO
+        IF (Ch(p) >= 49) & (Ch(p) <= 57) & (digit = 0) THEN digit := Ch(p) - 48; INC(p)
+        ELSIF Among(Ch(p), "+-") & (chomp = Clip) THEN IF Ch(p) = ORD("+") THEN chomp := Keep ELSE chomp := Strip END; INC(p) END
+      END;
+      r := Try(rules[RuleNamed("s-b-comment")].body, p, 0, 0);
+      WHILE r # 0 DO
+        p := results[r].end; longest := 0; q := p; WHILE Ch(q) = 32 DO INC(q) END;
+        WHILE IsBreak(Ch(q)) DO IF q - p > longest THEN longest := q - p END; p := BreakEnd(q); q := p; WHILE Ch(q) = 32 DO INC(q) END END;
+        IF digit > 0 THEN k := digit; IF n > 0 THEN INC(k, n) END              (* See README on the top of a document. *)
+        ELSIF (q < stop) & (q - p >= n + 1) THEN k := q - p; IF longest > k THEN k := -1 END
+        ELSE k := longest; IF n + 1 > k THEN k := n + 1 END; IF (q = stop) & (q - p > k) THEN k := q - p END END;
+        IF k >= 0 THEN
+          t := Try(rules[RuleNamed("text-content")].body, results[r].end, k, Text + 2 * chomp + folded);
+          WHILE t # 0 DO
+            q := results[t].end; Add(list, q, Plant(Block, results[t].tree, 0));
+            (* Blanks at the end of the input. *)
+            rest := q; WHILE Ch(rest) = 32 DO INC(rest) END;
+            IF ~strict & (rest = stop) & IsBreak(Ch(q - 1)) & (q >= results[r].end) THEN Add(list, stop, Plant(Block, results[t].tree, 0)) END;
+            t := results[t].next
+          END
+        END;
+        r := results[r].next
+      END
+    END
+  END BlockText;
+
+  PROCEDURE TagText;
+  VAR e, h, end: INTEGER; found: BOOLEAN;
+  BEGIN
+    IF Ch(pos) = ORD("!") THEN
+      IF Ch(pos + 1) = ORD("<") THEN e := Uri(pos + 2, FALSE); IF (e > pos + 2) & (Ch(e) = ORD(">")) THEN Add(list, e + 1, Plant(Tag, pos, e + 1)) END END;
+      e := pos + 1; WHILE IsWord(Ch(e)) DO INC(e) END; found := FALSE;
+      IF Ch(e) = ORD("!") THEN h := e + 1; end := Uri(h, TRUE); IF end > h THEN Add(list, end, Plant(Tag, pos, end)); found := TRUE END END;
+      IF ~found THEN h := pos + 1; end := Uri(h, TRUE); IF end > h THEN Add(list, end, Plant(Tag, pos, end)); found := TRUE END END;      (* Never a shorter one. *)
+      IF ~found THEN Add(list, pos + 1, Plant(Tag, pos, pos + 1)) END
+    END
+  END TagText;
+
+  PROCEDURE Run(end: INTEGER; tree: BOOLEAN);
+  BEGIN IF tree & (end > pos) THEN Add(list, end, Plant(Piece, pos, end)) ELSE Add(list, end, 0) END
+  END Run;
+
+BEGIN
+  list.first := 0; list.last := 0; op := items[item].op; kept := (op = Star) OR (op = Call);
+  IF op = Call THEN
+    r := items[item].a;
+    IF ~rules[r].hasN THEN n := 0 ELSIF items[item].n >= 150 THEN n := items[item].n - 200 ELSIF items[item].n < 50 THEN n := n + items[item].n END;
+    IF ~rules[r].hasC THEN c := 0 ELSIF items[item].c >= 0 THEN c := items[item].c
+    ELSIF items[item].c = -2 THEN IF (c = Key) OR (c = FKey) THEN c := FKey ELSE c := FIn END END;
+    item := rules[r].body
+  END;
+  (* A rule at a place is tried once. *)
+  IF kept THEN
+    h := (item * 1000003 + pos * 7919 + n * 104729 + c * 31) MOD Places;
+    WHILE (places[h].run = run) & ((places[h].item # item) OR (places[h].pos # pos) OR (places[h].n # n) OR (places[h].c # c)) DO h := (h + 1) MOD Places END;
+    IF places[h].run = run THEN list.first := places[h].first; kept := FALSE; op := -1 END
+  END;
+  IF full OR (op = -1) THEN
+  ELSIF op = Call THEN list.first := Try(item, pos, n, c)
+  ELSE
+    CASE op OF
+      Nothing: Add(list, pos, 0)
+    | Then:
+        r := Try(items[item].a, pos, n, c);
+        WHILE r # 0 DO
+          s := Try(items[item].b, results[r].end, n, c);
+          WHILE s # 0 DO Add(list, results[s].end, Joined(results[r].tree, results[s].tree)); s := results[s].next END;
+          r := results[r].next
+        END
+    | Else:
+        r := Try(items[item].a, pos, n, c); WHILE r # 0 DO Add(list, results[r].end, results[r].tree); r := results[r].next END;
+        r := Try(items[item].b, pos, n, c); WHILE r # 0 DO Add(list, results[r].end, results[r].tree); r := results[r].next END
+    | Star:
+        r := Try(items[item].a, pos, n, c);
+        WHILE r # 0 DO
+          IF results[r].end > pos THEN
+            s := Try(item, results[r].end, n, c);
+            WHILE s # 0 DO Add(list, results[s].end, Joined(results[r].tree, results[s].tree)); s := results[s].next END
+          END;
+          r := results[r].next
+        END;
+        Add(list, pos, 0)
+    | Literal: IF Ch(pos) = ORD(items[item].name[0]) THEN Add(list, pos + 1, 0) END
+    | Give: Add(list, pos, Plant(items[item].a, 0, 0))
+    | Guard: IF Holds(items[item].name, c) THEN Add(list, pos, 0) END
+    | Make:
+        r := Try(items[item].a, pos, n, c);
+        WHILE r # 0 DO
+          s := results[r].tree;
+          IF (items[item].b # Node) OR (trees[s].kind = Join) THEN s := Plant(items[item].b, s, 0) END;
+          Add(list, results[r].end, s); r := results[r].next
+        END
+    | Deeper: k := 0; WHILE Ch(pos + k) = 32 DO INC(k) END; IF k >= n + 1 THEN list.first := Try(items[item].a, pos, k, c) END
+    | Compact: k := 0; WHILE Ch(pos + k) = 32 DO INC(k) END; list.first := Try(items[item].a, pos + k, n + 1 + k, c)
+    | Short:
+        r := Try(items[item].a, pos, n, c);
+        WHILE r # 0 DO IF results[r].end - pos <= 1024 THEN Add(list, results[r].end, results[r].tree) END; r := results[r].next END
+    | Special:
+        name := items[item].name; from := pos;
+        IF name = "@indent" THEN k := 0; WHILE (k < n) & (Ch(pos + k) = 32) DO INC(k) END; IF k >= n THEN Add(list, pos + k, 0) END
+        ELSIF name = "@indent-upto" THEN IF n >= 0 THEN k := 0; WHILE (k < n) & (Ch(pos + k) = 32) DO INC(k) END; FOR k := k TO 0 BY -1 DO Add(list, pos + k, 0) END END
+        ELSIF name = "@blanks" THEN WHILE IsBlank(Ch(from)) DO INC(from) END; IF from > pos THEN Add(list, from, 0) END
+        ELSIF name = "@blanks-too" THEN WHILE IsBlank(Ch(from)) DO INC(from) END; Run(from, TRUE)
+        ELSIF name = "@start" THEN IF (pos = 0) OR IsBreak(text[pos - 1]) OR (text[pos - 1] = 0FEFFH) THEN Add(list, pos, 0) END
+        ELSIF name = "@end" THEN IF pos = stop THEN Add(list, pos, 0) END
+        ELSIF name = "@break" THEN IF IsBreak(Ch(pos)) THEN Add(list, BreakEnd(pos), 0) END
+        ELSIF name = "@rest" THEN WHILE NonBreak(Ch(from)) DO INC(from) END; Add(list, from, 0)
+        ELSIF name = "@text" THEN WHILE NonBreak(Ch(from)) DO INC(from) END; IF from > pos THEN Run(from, TRUE) END
+        ELSIF name = "@nothing" THEN Add(list, pos, 0)
+        ELSIF name = "@apart" THEN IF ~NonSpace(Ch(pos)) THEN Add(list, pos, 0) END
+        ELSIF name = "@no-blank" THEN IF NonSpace(Ch(pos)) THEN Add(list, pos, 0) END
+        ELSIF name = "@a-blank" THEN IF IsBlank(Ch(pos)) THEN Add(list, pos, 0) END
+        ELSIF name = "@unsafe" THEN IF ~Safe(c, Ch(pos)) THEN Add(list, pos, 0) END
+        ELSIF name = "@name" THEN WHILE NonSpace(Ch(from)) & ~IsFlow(Ch(from)) DO INC(from) END; IF from > pos THEN Run(from, TRUE) END
+        ELSIF name = "@tag" THEN TagText
+        ELSIF name = "@block-text" THEN BlockText
+        ELSIF name = "@double" THEN Run(QuotedLine(pos, TRUE), TRUE)
+        ELSIF name = "@single" THEN Run(QuotedLine(pos, FALSE), TRUE)
+        ELSIF name = "@some-double" THEN from := QuotedLine(pos, TRUE); IF from > pos THEN Run(from, TRUE) END
+        ELSIF name = "@some-single" THEN from := QuotedLine(pos, FALSE); IF from > pos THEN Run(from, TRUE) END
+        ELSIF name = "@no-double" THEN IF QuotedLine(pos, TRUE) = pos THEN Add(list, pos, 0) END
+        ELSIF name = "@no-single" THEN IF QuotedLine(pos, FALSE) = pos THEN Add(list, pos, 0) END
+        ELSIF name = "@plain-line" THEN IF ~IsBlank(Ch(pos)) THEN from := PlainLine(pos, c); IF from > pos THEN Run(from, TRUE) END END
+        ELSE
+          ASSERT(name = "@plain-first"); k := Ch(pos);                     (* [126] *)
+          IF NonSpace(k) & ((Among(k, "-?:") & Safe(c, Ch(pos + 1))) OR ~Among(k, "-?:,[]{}#&*!|>'\"%@`")) THEN
+            from := PlainLine(pos + 1, c); IF from < pos + 1 THEN from := pos + 1 END; Run(from, TRUE)
+          END
+        END
+    END
+  END;
+  IF kept & ~full THEN
+    (* Others may have come to the free place meanwhile. *)
+    WHILE places[h].run = run DO h := (h + 1) MOD Places END;
+    INC(placeCount); full := placeCount > 900000; places[h].run := run; places[h].item := item; places[h].pos := pos; places[h].n := n; places[h].c := c; places[h].first := list.first
+  END
+RETURN list.first
+END Try;
+
+(* ---- Chapter 9 ---- *)
+
+PROCEDURE Fresh(end: INTEGER);
+BEGIN INC(run); stop := end; resultCount := 1; placeCount := 0
+END Fresh;
+
+(* Where the first result of a rule ends, or -1. *)
+PROCEDURE Longest(rule: STRING; pos: INTEGER): INTEGER;
+VAR r, end: INTEGER;
+BEGIN Fresh(size); end := -1; r := Try(rules[RuleNamed(rule)].body, pos, 0, 0); IF r # 0 THEN end := results[r].end END
+RETURN end
+END Longest;
+
+(* [206] *)
+PROCEDURE Marker(pos: INTEGER; mark: CHAR): BOOLEAN;
+VAR i: INTEGER; is: BOOLEAN;
+BEGIN
+  is := pos + 3 <= size; FOR i := pos TO pos + 2 DO is := is & (text[i] = ORD(mark)) END
+RETURN is & ((pos + 3 = size) OR IsBlank(text[pos + 3]) OR IsBreak(text[pos + 3]))
+END Marker;
+
+(* The start of the next line. *)
+PROCEDURE NextLine(pos: INTEGER): INTEGER;
+BEGIN stop := size; WHILE (pos < size) & ~IsBreak(text[pos]) DO INC(pos) END; IF pos < size THEN pos := BreakEnd(pos) END
+RETURN pos
+END NextLine;
+
+(* [82]: the words of a directive. Its end, or -1. *)
+PROCEDURE Directive(pos, document: INTEGER): INTEGER;
+VAR i, k, words: INTEGER; open, valid, tag: BOOLEAN;
+BEGIN
+  stop := size; words := 0; k := directiveCount[document]; INC(pos); directives[document, k, 0] := pos; i := pos; open := TRUE; valid := TRUE; tag := FALSE;
+  WHILE open DO
+    WHILE (i < size) & ~IsBlank(text[i]) & ~IsBreak(text[i]) DO valid := valid & NonBreak(text[i]); INC(i) END;
+    IF i > pos THEN INC(words) END;
+    IF words = 1 THEN tag := (i - pos = 3) & (text[pos] = ORD("T")) & (text[pos + 1] = ORD("A")) & (text[pos + 2] = ORD("G")) END;
+    directives[document, k, 1] := i; pos := i; WHILE IsBlank(Ch(i)) DO INC(i) END;
+    open := (words > 0) & (i > pos) & (i < size) & ~IsBreak(text[i]) & ((text[i] # ORD("#")) OR tag & (words < 3)) & ~(tag & (words = 3)); IF open THEN pos := i END
+  END;
+  IF ~valid OR (words = 0) THEN pos := -1 END; INC(directiveCount[document])
+RETURN pos
+END Directive;
+
+(* What Read is to read. *)
+PROCEDURE Load*(stream: STRING);
+VAR i: INTEGER;
+BEGIN ASSERT(LEN(stream) < Most); size := LEN(stream); FOR i := 0 TO size - 1 DO text[i] := ORD(stream[i]) END
+END Load;
+
+(* [202] to [211]: read all that is in text. The number of documents, whose trees
+   are in roots, or -1 if it is no stream, or -2 if there was no room to tell.
+   Otherwise than strictly it also allows what @oberon/yaml allows on purpose:
+   a closing bracket in the column of the collection around it [69], a line of
+   blanks alone as an empty line in flow texts [70], a surrogate pair [60], blanks
+   after a block text at the end of the input [167], and a line of a double-quoted
+   text that has nothing but the \ at its end [115]. *)
+PROCEDURE Read*(strictly: BOOLEAN): INTEGER;
+VAR pos, before, count, end, r, rule: INTEGER; bare, open, explicit: BOOLEAN;
+BEGIN
+  IF ruleCount = 0 THEN Prepare END;
+  strict := strictly; full := FALSE; treeCount := 1; trees[0].kind := None; pos := 0; count := 0; bare := TRUE; open := TRUE;
+  WHILE open DO
+    IF bare THEN                                                           (* [202] *)
+      REPEAT before := pos; IF (pos < size) & (text[pos] = 0FEFFH) THEN INC(pos) END; pos := Longest("l-comments", pos) UNTIL pos = before
+    END;
+    IF pos = size THEN open := FALSE
+    ELSIF Marker(pos, ".") THEN                                            (* [205] *)
+      pos := Longest("comments", pos + 3); bare := TRUE; IF pos < 0 THEN count := -1; open := FALSE END
+    ELSE
+      ASSERT(count < Documents); directiveCount[count] := 0;
+      WHILE open & bare & (pos < size) & (text[pos] = ORD("%")) DO
+        pos := Directive(pos, count); IF pos >= 0 THEN pos := Longest("comments", pos) END; open := pos >= 0
+      END;
+      IF open THEN
+        explicit := Marker(pos, "-"); IF explicit THEN INC(pos, 3) ELSE open := bare & (directiveCount[count] = 0) END
+      END;
+      IF open THEN
+        end := pos; IF (pos > 0) & ~IsBreak(text[pos - 1]) THEN end := NextLine(pos) END;
+        WHILE (end < size) & ~Marker(end, "-") & ~Marker(end, ".") DO end := NextLine(end) END;
+        Fresh(end); IF explicit THEN rule := RuleNamed("explicit") ELSE rule := RuleNamed("bare") END;
+        r := Try(rules[rule].body, pos, 0, 0); WHILE (r # 0) & (results[r].end # end) DO r := results[r].next END;
+        open := r # 0; IF open THEN roots[count] := results[r].tree; INC(count); pos := end; bare := FALSE END
+      END;
+      IF ~open THEN count := -1 END
+    END
+  END;
+  stop := size; IF full THEN count := -2 END
+RETURN count
+END Read;
+END Productions.

@@ -1,0 +1,87 @@
+MODULE YAML;
+(* The entries of lists and maps in block style. *)
+
+(* The next line has another entry of the collection in column. If not, it
+   belongs further out, or nowhere. *)
+PROCEDURE Continues(VAR p: Parser; column: INTEGER): BOOLEAN;
+VAR more: BOOLEAN;
+BEGIN
+  more := (p.status = Ok) & ~p.ended;
+  IF more THEN
+    IF p.tab THEN Fail(p, Syntax, Tab, p.lineStart + p.indent); more := FALSE
+    ELSIF p.indent < column THEN p.closed := column; p.closedAt := p.at; more := FALSE
+    ELSIF p.indent > column THEN
+      p.found := p.indent; p.low := column; p.high := p.closed;
+      IF (p.closedAt = p.at) & (p.closed > p.indent) THEN Fail(p, Syntax, Between, p.at) ELSE Fail(p, Syntax, Deeper, p.at) END;
+      more := FALSE
+    END
+  END
+RETURN more
+END Continues;
+
+(* From its first - on. parent is the column of the collection around it. *)
+PROCEDURE ReadBlockList(VAR p: Parser; n: Node; column, parent: INTEGER);
+VAR item: Node; more: BOOLEAN;
+BEGIN
+  more := p.status = Ok;
+  WHILE more DO
+    item := Add(p, n, p.at); INC(p.at); p.fresh := FALSE;
+    IF item # NIL THEN ReadBlockNode(p, item, column, FALSE, TRUE) END;
+    more := Continues(p, column);
+    IF more & ~AtSign(p, "-") THEN
+      more := FALSE;
+      IF column # parent THEN                                    (* else it is the next key of the map around *)
+        IF Peek(p, 0) = ORD("-") THEN Fail(p, Syntax, DashSpace, p.at) ELSE Fail(p, Syntax, WantDash, p.at) END
+      END
+    END
+  END
+END ReadBlockList;
+
+(* A key without ?, up to its colon. [192] *)
+PROCEDURE ReadKey(VAR p: Parser; key: Node; column: INTEGER);
+VAR props: Props; start, line, at, end: INTEGER; name, text: Chunk; json: BOOLEAN;
+BEGIN
+  start := p.at; line := p.lineStart; json := FALSE;
+  WHILE (p.status = Ok) & AtProperty(p) DO ReadProperty(p, FALSE, props); INC(p.at, Blanks(p)) END;
+  at := p.at;
+  IF p.status # Ok THEN
+  ELSIF AtColon(p, FALSE) THEN SetScalar(p, key, text, TRUE, props, start)
+  ELSIF HasProps(props) & IsGap(Peek(p, 0)) THEN Fail(p, Syntax, NotKey, start)
+  ELSIF Peek(p, 0) = ORD("*") THEN
+    IF HasProps(props) THEN Fail(p, Syntax, AliasProps, at) END;
+    ReadName(p, name);
+    IF p.status = Ok THEN Expand(p, name, key, at) END
+  ELSIF (Peek(p, 0) = ORD("[")) OR (Peek(p, 0) = ORD("{")) THEN Fail(p, Unsupported, ComplexKey, at)
+  ELSE ReadScalar(p, column + 1, FALSE, text, json); SetScalar(p, key, text, ~json, props, start) END;
+  IF p.status = Ok THEN
+    end := p.at; INC(p.at, Blanks(p));
+    IF AtColon(p, FALSE) THEN CheckKey(p, start, line)
+    ELSIF Peek(p, 0) = ORD(":") THEN Fail(p, Syntax, ColonSpace, p.at)
+    ELSE
+      IF ~json THEN ExplainKey(p, at, end) END;
+      Fail(p, Syntax, WantColon, end)
+    END
+  END
+END ReadKey;
+
+(* From its first key on. *)
+PROCEDURE ReadBlockMap(VAR p: Parser; n: Node; column: INTEGER);
+VAR key, item: Node; more, explicit: BOOLEAN; none: Props;
+BEGIN
+  more := p.status = Ok;
+  WHILE more DO
+    key := New(p, n, p.at); explicit := AtSign(p, "?"); item := NIL;
+    IF key # NIL THEN
+      IF explicit THEN INC(p.at); p.fresh := FALSE; ReadBlockNode(p, key, column, TRUE, TRUE) ELSE ReadKey(p, key, column) END;
+      item := AddKeyed(p, n, key)
+    END;
+    IF item # NIL THEN
+      IF ~explicit OR ~p.ended & ~p.tab & (p.indent = column) & AtSign(p, ":") THEN
+        INC(p.at); p.fresh := FALSE; ReadBlockNode(p, item, column, TRUE, explicit)
+      ELSE SetScalar(p, item, NIL, TRUE, none, key.start) END;
+      IF item.merges THEN CheckMerge(p, item) END
+    END;
+    more := Continues(p, column)
+  END
+END ReadBlockMap;
+END YAML.

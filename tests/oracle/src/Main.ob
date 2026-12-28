@@ -1,0 +1,258 @@
+(* Compares @oberon/yaml with stored answers (Cases), and on streams made from a
+   seed (Maker) with a second reader, which has the productions of YAML 1.2.2 as a
+   text (Productions, Reference). That one has to give the stored answers too. It
+   also reads what the builder writes. Documents with merge keys are compared with
+   the model that they were made from (Merges).
+   With a seed and a count as arguments it compares that many streams instead:
+   "main 7 10000". Psych has the answers of libyaml and of Ruby, for both. *)
+MODULE Main;
+IMPORT YAML, Cases, Maker, Merges, Psych, Reference, Trees, Console := IO.Console, Process, SYSTEM, Text;
+
+VAR shapes: INTEGER;                                         (* Streams that libyaml and the library read alike *)
+
+(* The number of v. One beyond the largest REAL has no value, and counts as infinity here with its sign. *)
+PROCEDURE RealOf(v: YAML.Value): REAL;
+VAR x, zero: REAL; status: INTEGER; s: STRING;
+BEGIN
+  status := YAML.GetReal(v, "", x);
+  IF status # YAML.Ok THEN
+    ASSERT((status = YAML.Overflow) & (YAML.GetSource(v, "", s) = YAML.Ok)); x := 1.0 / zero; IF s[0] = "-" THEN x := -x END
+  END
+RETURN x
+END RealOf;
+
+(* Everything in v on one line. Each value is read by its path in docs too. *)
+PROCEDURE Shown(docs, v: YAML.Value): STRING;
+VAR s, text: STRING; item, again: YAML.Value; i, n: INTEGER; x: REAL; truth: BOOLEAN;
+BEGIN
+  ASSERT(YAML.Get(docs, YAML.Path(v), again) = YAML.Ok);
+  ASSERT((YAML.Path(again) = YAML.Path(v)) & (YAML.Kind(again) = YAML.Kind(v)));
+  CASE YAML.Kind(v) OF
+    YAML.Map, YAML.Array:
+      i := 0;
+      WHILE YAML.Next(v, i, item) DO
+        IF i > 1 THEN s := s + "," END;
+        IF YAML.Kind(v) = YAML.Map THEN s := s + (YAML.Quote(YAML.Key(item)) + "=") END;
+        s := s + Shown(docs, item)
+      END;
+      ASSERT(i = YAML.Count(v));
+      IF YAML.Kind(v) = YAML.Map THEN s := "{" + s + "}" ELSE s := "[" + s + "]" END
+  | YAML.String: ASSERT(YAML.GetText(v, "", text) = YAML.Ok); s := "s" + YAML.Quote(text)
+  | YAML.Integer:
+      IF YAML.GetInt(v, "", n) = YAML.Ok THEN s := Text.FromInt(n)
+      ELSE ASSERT(YAML.GetInt(v, "", n) = YAML.Overflow); x := RealOf(v); s := "big" END
+  | YAML.Boolean: ASSERT(YAML.GetBool(v, "", truth) = YAML.Ok); s := Text.FromBool(truth)
+  | YAML.Float:
+      x := RealOf(v);
+      IF x # x THEN s := "nan" ELSE s := "f" + Text.LowerASCII(Text.FromUIntBase(SYSTEM.VAL(UINT64, x), 16)) END
+  | YAML.Null: s := "null"
+  END;
+  IF YAML.Kind(v) > YAML.String THEN ASSERT(YAML.GetSource(v, "", text) = YAML.Ok); s := s + ("~" + YAML.Quote(text)) END
+RETURN s
+END Shown;
+
+PROCEDURE Result(status: INTEGER; docs: YAML.Value; err: YAML.Error): STRING;
+VAR s: STRING; doc: YAML.Value; i: INTEGER;
+BEGIN
+  IF status = YAML.Ok THEN
+    i := 0;
+    WHILE YAML.Next(docs, i, doc) DO IF i > 1 THEN s := s + "\u{1e}" END; s := s + Shown(docs, doc) END
+  ELSE
+    ASSERT((err.code = status) & (err.line > 0) & (err.column > 0) & (err.offset >= 0) & (YAML.Kind(docs) = YAML.None));
+    IF status = YAML.Syntax THEN s := "syntax" ELSIF status = YAML.Duplicate THEN s := "duplicate"
+    ELSIF status = YAML.Unsupported THEN s := "unsupported" ELSE s := "status " + Text.FromInt(status) END
+  END
+RETURN s
+END Result;
+
+(* v again, by the calls of the builder. Keys become texts, and so do integers
+   that no INTEGER can hold. *)
+PROCEDURE Copy(VAR b: YAML.Builder; v: YAML.Value);
+VAR i, n: INTEGER; item: YAML.Value; x: REAL; truth: BOOLEAN; s: STRING;
+BEGIN
+  i := 0;
+  CASE YAML.Kind(v) OF
+    YAML.Map: YAML.BeginMap(b); WHILE YAML.Next(v, i, item) DO YAML.AddKey(b, YAML.Key(item)); Copy(b, item) END; YAML.EndMap(b)
+  | YAML.Array: YAML.BeginArray(b); WHILE YAML.Next(v, i, item) DO Copy(b, item) END; YAML.EndArray(b)
+  | YAML.String: ASSERT(YAML.GetText(v, "", s) = YAML.Ok); YAML.AddText(b, s)
+  | YAML.Integer:
+      IF YAML.GetInt(v, "", n) = YAML.Ok THEN YAML.AddInt(b, n)
+      ELSE ASSERT(YAML.GetSource(v, "", s) = YAML.Ok); YAML.AddText(b, s) END
+  | YAML.Float: x := RealOf(v); YAML.AddReal(b, x)
+  | YAML.Boolean: ASSERT(YAML.GetBool(v, "", truth) = YAML.Ok); YAML.AddBool(b, truth)
+  | YAML.Null: YAML.AddNull(b)
+  END
+END Copy;
+
+PROCEDURE Same(v, w: YAML.Value): BOOLEAN;
+VAR i, k, n, m: INTEGER; item, other: YAML.Value; x, y: REAL; same, truth, too: BOOLEAN; s, t: STRING;
+BEGIN
+  i := 0; k := 0;
+  IF (YAML.Kind(v) = YAML.Integer) & (YAML.GetInt(v, "", n) = YAML.Overflow) THEN
+    same := (YAML.GetSource(v, "", s) = YAML.Ok) & (YAML.GetText(w, "", t) = YAML.Ok) & (s = t)
+  ELSIF YAML.Kind(v) # YAML.Kind(w) THEN same := FALSE
+  ELSE
+    CASE YAML.Kind(v) OF
+      YAML.Map, YAML.Array:
+        same := YAML.Count(v) = YAML.Count(w);
+        WHILE same & YAML.Next(v, i, item) DO same := YAML.Next(w, k, other) & (YAML.Key(item) = YAML.Key(other)) & Same(item, other) END
+    | YAML.String: same := (YAML.GetText(v, "", s) = YAML.Ok) & (YAML.GetText(w, "", t) = YAML.Ok) & (s = t)
+    | YAML.Integer: same := (YAML.GetInt(v, "", n) = YAML.Ok) & (YAML.GetInt(w, "", m) = YAML.Ok) & (n = m)
+    | YAML.Float:
+        x := RealOf(v); y := RealOf(w); same := ((x # x) & (y # y) OR (SYSTEM.VAL(UINT64, x) = SYSTEM.VAL(UINT64, y)))
+    | YAML.Boolean: same := (YAML.GetBool(v, "", truth) = YAML.Ok) & (YAML.GetBool(w, "", too) = YAML.Ok) & (truth = too)
+    | YAML.Null: same := TRUE
+    END
+  END
+RETURN same
+END Same;
+
+(* Write the documents, and text itself as a value and as a key in different
+   places. written is what comes out, and back its value. *)
+PROCEDURE Rewrite(text: STRING; docs: YAML.Value; VAR written: STRING; VAR back: YAML.Value);
+VAR b: YAML.Builder; err: YAML.Error; item: YAML.Value; got: STRING;
+BEGIN
+  YAML.BeginMap(b);
+    YAML.AddKey(b, "docs"); IF YAML.Kind(docs) = YAML.None THEN YAML.AddNull(b) ELSE Copy(b, docs) END;
+    YAML.PutText(b, "text", text);
+    YAML.AddKey(b, "in"); YAML.BeginArray(b); YAML.AddText(b, text); YAML.BeginArray(b);
+      YAML.AddText(b, text); YAML.BeginMap(b); YAML.PutText(b, text, text); YAML.EndMap(b);
+    YAML.EndArray(b); YAML.EndArray(b);
+  YAML.EndMap(b);
+  ASSERT(YAML.Finish(b, written, err) = YAML.Ok);
+  ASSERT(YAML.Parse(written, back, err) = YAML.Ok);
+  IF YAML.Kind(docs) # YAML.None THEN ASSERT((YAML.Get(back, "docs", item) = YAML.Ok) & Same(docs, item)) END;
+  ASSERT((YAML.GetText(back, "text", got) = YAML.Ok) & (got = text));
+  ASSERT((YAML.GetText(back, "in[0]", got) = YAML.Ok) & (got = text)); ASSERT((YAML.GetText(back, "in[1][0]", got) = YAML.Ok) & (got = text));
+  ASSERT((YAML.GetText(back, "in[1][1]." + YAML.Quote(text), got) = YAML.Ok) & (got = text))
+END Rewrite;
+
+(* want is what is read, or the statuses allowed after "!". *)
+PROCEDURE Case(text, want: STRING);
+VAR docs, doc, alone, back: YAML.Value; err, one: YAML.Error; got, written: STRING; i: INTEGER; ok: BOOLEAN;
+BEGIN
+  got := Result(YAML.ParseAll(text, docs, err), docs, err); i := 0;
+  IF Text.StartsWith(want, "!") THEN ok := Text.Contains(want, got) ELSE ok := got = want END;
+  IF ~ok THEN ASSERT(Console.ErrorLine(text + "\n--- want " + want + "\n--- got " + got) = 0) END;
+  ASSERT(ok);
+  (* Alone, one document is the same. *)
+  IF YAML.Count(docs) = 1 THEN
+    ASSERT(YAML.Next(docs, i, doc) & (YAML.Parse(text, alone, one) = YAML.Ok) & (Shown(alone, alone) = Shown(docs, doc)))
+  ELSIF YAML.Count(docs) > 1 THEN ASSERT(YAML.Parse(text, alone, one) = YAML.ManyDocuments) END;
+  Rewrite(text, docs, written, back)
+END Case;
+
+(* The same for one document with merge keys, which only Limits allow. *)
+PROCEDURE Merge(text, want: STRING);
+VAR doc: YAML.Value; err: YAML.Error; limits: YAML.Limits;
+BEGIN
+  YAML.Defaults(limits); limits.mergeKeys := TRUE;
+  ASSERT(YAML.ParseBytesWithin(Text.Encode(text), limits, doc, err) = YAML.Ok);
+  IF Shown(doc, doc) # want THEN ASSERT(Console.ErrorLine(text + "\n--- want " + want + "\n--- got " + Shown(doc, doc)) = 0) END;
+  ASSERT(Shown(doc, doc) = want)
+END Merge;
+
+(* What the second reader says about the same. *)
+PROCEDURE Checked(text, want: STRING);
+VAR answer: STRING;
+BEGIN
+  Case(text, want); answer := Reference.Answer(text, FALSE);
+  IF answer # want THEN ASSERT(Console.ErrorLine(text + "\n--- want " + want + "\n--- reference " + answer) = 0) END;
+  ASSERT(want = answer)
+END Checked;
+
+PROCEDURE Compare(seed, count: INTEGER);
+VAR m: Maker.Maker; i, refused, known: INTEGER; docs, none, back: YAML.Value; err: YAML.Error; text, answer, written, strict: STRING;
+BEGIN
+  Maker.Start(m, seed); refused := 0; known := 0;
+  FOR i := 1 TO count DO
+    text := Maker.Next(m); answer := Reference.Answer(text, FALSE);
+    IF answer # "?" THEN INC(known); INC(refused, ORD(Text.StartsWith(answer, "!"))); Case(text, answer) END;
+    docs := none; IF YAML.ParseAll(text, docs, err) = YAML.Ok THEN END;
+    Rewrite(text, docs, written, back); strict := Reference.Answer(written, TRUE);
+    IF (strict # "?") & (strict # Shown(back, back)) THEN ASSERT(Console.ErrorLine(written + "\n--- reference " + strict + "\n--- got " + Shown(back, back)) = 0) END;
+    ASSERT((strict = "?") OR (Shown(back, back) = strict));
+    Merges.Next(m, ODD(i), text, answer); Merge(text, answer)
+  END;
+  (* Nearly all are small enough for the reference, and both kinds are there. *)
+  ASSERT((count < 100) OR (known > count - count DIV 50) & (refused > count DIV 5) & (refused < count - count DIV 5));
+  ASSERT(Console.PrintLine(Text.FromInt(known) + " streams, " + Text.FromInt(refused) + " of them refused, are the same") = 0)
+END Compare;
+
+(* v as Psych.ob has it. *)
+PROCEDURE Typed(v: YAML.Value): STRING;
+VAR s, text: STRING; i, n: INTEGER; item: YAML.Value; x: REAL;
+BEGIN
+  i := 0;
+  CASE YAML.Kind(v) OF
+    YAML.Map:
+      WHILE YAML.Next(v, i, item) DO IF i > 1 THEN s := s + "," END; s := s + ("[" + Reference.JSON(YAML.Key(item)) + "," + Typed(item) + "]") END; s := "[\"map\",[" + s + "]]"
+  | YAML.Array: WHILE YAML.Next(v, i, item) DO IF i > 1 THEN s := s + "," END; s := s + Typed(item) END; s := "[\"seq\",[" + s + "]]"
+  | YAML.String: ASSERT(YAML.GetText(v, "", text) = YAML.Ok); s := "[\"str\"," + Reference.JSON(text) + "]"
+  | YAML.Integer: ASSERT(YAML.GetInt(v, "", n) = YAML.Ok); s := "[\"int\",\"" + Text.FromInt(n) + "\"]"
+  | YAML.Float:
+      x := RealOf(v);
+      IF x # x THEN s := "[\"float\",\"nan\"]" ELSE s := "[\"float\",\"" + Text.LowerASCII(Text.FromUIntBase(SYSTEM.VAL(UINT64, x), 16)) + "\"]" END
+  | YAML.Boolean, YAML.Null: ASSERT(YAML.GetSource(v, "", text) = YAML.Ok); s := "[\"other\"," + text + "]"
+  END
+RETURN s
+END Typed;
+
+(* Texts and sources, as Trees has them. *)
+PROCEDURE Shape(v: YAML.Value): STRING;
+VAR s: STRING; i: INTEGER; item: YAML.Value;
+BEGIN
+  i := 0;
+  CASE YAML.Kind(v) OF
+    YAML.Map: WHILE YAML.Next(v, i, item) DO IF i > 1 THEN s := s + "," END; s := s + (Reference.JSON(YAML.Key(item)) + "=" + Shape(item)) END; s := "{" + s + "}"
+  | YAML.Array: WHILE YAML.Next(v, i, item) DO IF i > 1 THEN s := s + "," END; s := s + Shape(item) END; s := "[" + s + "]"
+  | YAML.String: ASSERT(YAML.GetText(v, "", s) = YAML.Ok); s := Reference.JSON(s)
+  | YAML.Integer, YAML.Float, YAML.Boolean, YAML.Null: ASSERT(YAML.GetSource(v, "", s) = YAML.Ok); s := Reference.JSON(s)
+  END
+RETURN s
+END Shape;
+
+(* The second reader has the trees of libyaml, or a reason for others. The library
+   refuses what libyaml refuses, and has the same texts in the same places. What
+   only it can see, like a key that is there twice, the second reader knows too. *)
+PROCEDURE Stored(text, trees, rule: STRING);
+VAR docs, doc: YAML.Value; err: YAML.Error; i, status: INTEGER; shape: STRING;
+BEGIN
+  Case(text, Reference.Answer(text, FALSE));
+  IF rule # "" THEN ASSERT(Reference.Trees(text, TRUE) # trees)
+  ELSE
+    shape := Reference.Trees(text, TRUE);
+    IF shape # trees THEN ASSERT(Console.ErrorLine(text + "\n--- libyaml   " + trees + "\n--- reference " + shape) = 0) END;
+    ASSERT(shape = trees); status := YAML.ParseAll(text, docs, err); shape := "";
+    IF trees = "null" THEN ASSERT(status # YAML.Ok)
+    ELSIF status = YAML.Ok THEN
+      i := 0; WHILE YAML.Next(docs, i, doc) DO IF i > 1 THEN shape := shape + "\u{1e}" END; shape := shape + Shape(doc) END;
+      IF shape # Trees.Shape(trees) THEN ASSERT(Console.ErrorLine(text + "\n--- libyaml " + Trees.Shape(trees) + "\n--- got     " + shape) = 0) END;
+      ASSERT(shape = Trees.Shape(trees)); INC(shapes)
+    END
+  END
+END Stored;
+
+PROCEDURE Loaded(text, value: STRING);
+VAR doc: YAML.Value; err: YAML.Error; limits: YAML.Limits; got: STRING;
+BEGIN
+  YAML.Defaults(limits); limits.mergeKeys := TRUE;
+  ASSERT(YAML.ParseBytesWithin(Text.Encode(text), limits, doc, err) = YAML.Ok); got := Typed(doc);
+  IF got # value THEN ASSERT(Console.ErrorLine(text + "\n--- Psych " + value + "\n--- got   " + got) = 0) END;
+  ASSERT(got = value)
+END Loaded;
+
+PROCEDURE Argument(i, default: INTEGER): INTEGER;
+VAR s: STRING; bad: INTEGER;
+BEGIN IF Process.Argument(i, s) = Process.Ok THEN ASSERT(Text.ParseInt(s, default, bad) = 0) END
+RETURN default
+END Argument;
+
+PROCEDURE main(): INTEGER;
+VAR first: STRING;
+BEGIN
+  IF Process.Argument(0, first) # Process.Ok THEN Cases.All(Checked, Merge); Psych.All(Stored, Loaded); ASSERT(shapes > 100); Compare(20261227, 500)
+  ELSE Compare(Argument(0, 1), Argument(1, 1000)) END
+RETURN 0
+END main;
+END Main.

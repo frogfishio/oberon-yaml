@@ -1,0 +1,424 @@
+MODULE YAML;
+(* Walking through a Value and reading it by path. *)
+IMPORT SYSTEM, Math, Strings := Text;
+
+(* An unsigned field of the node at. *)
+PROCEDURE Field(v: Value; at, field: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN i := at * NodeSize + field
+RETURN v.nodes[i] + 256 * (v.nodes[i + 1] + 256 * (v.nodes[i + 2] + 256 * v.nodes[i + 3]))
+END Field;
+
+PROCEDURE NumberOf(v: Value): INTEGER;
+VAR high: INTEGER;
+BEGIN
+  high := Field(v, v.at, NumberAt + 4); IF high >= 80000000H THEN DEC(high, 100000000H) END   (* LIMITS.md#layout-of-a-node *)
+RETURN high * 100000000H + Field(v, v.at, NumberAt)
+END NumberOf;
+
+(* An integer beyond 64 bits. *)
+PROCEDURE IsBig(v: Value): BOOLEAN;
+RETURN ODD(Field(v, v.at, KindAt) DIV Big)
+END IsBig;
+
+(* ---- Walking ---- *)
+
+(** What a value is: Map, Array, String and so on. None for a Value that nothing was read into. *)
+PROCEDURE Kind*(v: Value): INTEGER;
+VAR kind: INTEGER;
+BEGIN kind := None; IF LEN(v.nodes) > 0 THEN kind := Field(v, v.at, KindAt) MOD Big END
+RETURN kind
+END Kind;
+
+(** A kind with its article, for a message: "an integer". *)
+PROCEDURE KindName*(kind: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE kind OF
+    Map: s := "a map"
+  | Array: s := "an array"
+  | String: s := "a string"
+  | Integer: s := "an integer"
+  | Float: s := "a float"
+  | Boolean: s := "a boolean"
+  | Null: s := "a null"
+  ELSE s := "nothing" END
+RETURN s
+END KindName;
+
+(** How many values a map or an array has. 0 for every other kind. *)
+PROCEDURE Count*(v: Value): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF (Kind(v) = Map) OR (Kind(v) = Array) THEN n := Field(v, v.at, CountAt) END
+RETURN n
+END Count;
+
+(** Walk through a map or an array in the order of the file. Start with `index` 0: each TRUE gives the next value and moves `index`.
+    FALSE after the last one, and for a value of another kind. Then `item` and `index` are unchanged. *)
+PROCEDURE Next*(v: Value; VAR index: INTEGER; VAR item: Value): BOOLEAN;
+VAR found: BOOLEAN; at: INTEGER;
+BEGIN
+  found := (index >= 0) & (index < Count(v));
+  IF found THEN at := Field(v, v.at, FirstAt) + index; item := v; item.at := at; INC(index) END
+RETURN found
+END Next;
+
+(** The line of the key that names `v`, or of `v` itself in an array, from 1. What comes from an alias has the place where it is
+    written. 0 for what a program has made. *)
+PROCEDURE Line*(v: Value): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF LEN(v.nodes) > 0 THEN n := Field(v, v.at, LineAt) END
+RETURN n
+END Line;
+
+(** The column of that place, from 1 and in characters. 0 for what a program has made. *)
+PROCEDURE Column*(v: Value): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF LEN(v.nodes) > 0 THEN n := Field(v, v.at, ColumnAt) END
+RETURN n
+END Column;
+
+PROCEDURE KeyOf(v: Value; at: INTEGER): STRING;
+RETURN Decoded(v.text, Field(v, at, KeyAt), Field(v, at, KeySize))
+END KeyOf;
+
+(** The key of `v` in its map, without the quotes that it has in the file. Empty for a value in an array and for a whole
+    document. *)
+PROCEDURE Key*(v: Value): STRING;
+VAR s: STRING;
+BEGIN IF LEN(v.nodes) > 0 THEN s := KeyOf(v, v.at) END
+RETURN s
+END Key;
+
+PROCEDURE IsBare(b: INTEGER): BOOLEAN;
+RETURN IsWord(b) OR (b = 95)
+END IsBare;
+
+(** A key as it is written in a path: in quotes unless it has only letters of ASCII, digits, - and _. Use it for a key that comes
+    from outside: "hosts." + YAML.Quote(name) + ".port". *)
+PROCEDURE Quote*(key: STRING): STRING;
+VAR s, digits: STRING; i, c: INTEGER; bare: BOOLEAN;
+BEGIN
+  bare := LEN(key) > 0; i := 0;
+  WHILE bare & (i < LEN(key)) DO bare := IsBare(ORD(key[i])); INC(i) END;
+  IF bare THEN s := key
+  ELSE
+    s := "\"";
+    FOR i := 0 TO LEN(key) - 1 DO
+      c := ORD(key[i]);
+      IF (c = ORD("\"")) OR (c = ORD("\\")) THEN s := s + ("\\" + STR(key[i]))
+      ELSIF IsUnsafe(c) THEN
+        digits := "000" + Strings.FromIntBase(c, 16); ASSERT(Strings.Substr(digits, LEN(digits) - 4, 4, digits));
+        s := s + ("\\u" + digits)
+      ELSE s := s + STR(key[i]) END
+    END;
+    s := s + "\""
+  END
+RETURN s
+END Quote;
+
+(** Where `v` is in its document, as `Get` takes it: servers[0].name. Empty for the document itself. In the result of `ParseAll` it
+    starts with the position of the document. *)
+PROCEDURE Path*(v: Value): STRING;
+VAR s, step: STRING; at, parent: INTEGER;
+BEGIN
+  at := v.at;
+  WHILE at # 0 DO
+    parent := Field(v, at, ParentAt);
+    IF Field(v, parent, KindAt) MOD Big = Array THEN step := "[" + Strings.FromInt(at - Field(v, parent, FirstAt)) + "]"
+    ELSE step := Quote(KeyOf(v, at)); IF parent # 0 THEN step := "." + step END END;
+    s := step + s; at := parent
+  END
+RETURN s
+END Path;
+
+(* ---- Reading by path ---- *)
+
+(* Below, at or above 0: key before, equal to or after the key of the node at. *)
+PROCEDURE CompareKey(key: BYTES; v: Value; at: INTEGER): INTEGER;
+VAR i, start, size, order: INTEGER;
+BEGIN
+  start := Field(v, at, KeyAt); size := Field(v, at, KeySize); i := 0; order := 0;
+  WHILE (order = 0) & (i < LEN(key)) & (i < size) DO order := key[i] - v.text[start + i]; INC(i) END;
+  IF order = 0 THEN order := LEN(key) - size END
+RETURN order
+END CompareKey;
+
+(* Go from item to its key or its position. Below a null there is nothing, as
+   below a map that is empty: "server:" with all its lines commented out. *)
+PROCEDURE Enter(VAR item: Value; kind: INTEGER; key: BYTES; index: INTEGER): INTEGER;
+VAR status, at, order: INTEGER;
+BEGIN
+  status := Missing;
+  IF (Kind(item) # None) & (Kind(item) # Null) THEN
+    IF Kind(item) # kind THEN status := WrongType
+    ELSIF kind = Array THEN IF Next(item, index, item) THEN status := Ok END
+    ELSE
+      at := Field(item, item.at, RootAt);
+      WHILE (at # 0) & (status = Missing) DO
+        order := CompareKey(key, item, at);
+        IF order = 0 THEN item.at := at; status := Ok
+        ELSIF order < 0 THEN at := Field(item, at, LeftAt)
+        ELSE at := Field(item, at, RightAt) END
+      END
+    END
+  END
+RETURN status
+END Enter;
+
+(* One name of a path, bare or in quotes. *)
+PROCEDURE PathName(VAR p: Parser; VAR name: BYTES): BOOLEAN;
+VAR g: Gather; text: Chunk; ok: BOOLEAN;
+BEGIN
+  ok := (Peek(p, 0) = ORD("\"")) OR (Peek(p, 0) = ORD("'"));
+  IF ok THEN
+    ReadQuoted(p, 0, text); ok := (p.status = Ok) & (p.lineStart = 0);
+    IF ok THEN name := BytesOf(text) END; Release(p)
+  ELSE
+    WHILE IsBare(Peek(p, 0)) DO ok := TRUE; Put(g, Peek(p, 0)); INC(p.at) END;
+    name := Gathered(g)
+  END
+RETURN ok
+END PathName;
+
+(* The step at p.at, and after it: a name, or an index from 0. index is -1 for a
+   name. FALSE if the path is wrong there. *)
+PROCEDURE NextStep(VAR p: Parser; VAR name: BYTES; VAR index: INTEGER): BOOLEAN;
+VAR valid: BOOLEAN; start: INTEGER;
+BEGIN
+  index := -1; valid := TRUE;
+  IF Peek(p, 0) = ORD("[") THEN
+    INC(p.at); index := 0; start := p.at;
+    WHILE DigitOf(Peek(p, 0), 10) >= 0 DO
+      index := Math.Min(10 * index + DigitOf(Peek(p, 0), 10), MaxEntries); INC(p.at)
+    END;
+    valid := (p.at > start) & (Peek(p, 0) = ORD("]")); INC(p.at)
+  ELSE
+    IF p.at > 0 THEN valid := Peek(p, 0) = ORD("."); INC(p.at) END;
+    valid := valid & PathName(p, name)
+  END
+RETURN valid
+END NextStep;
+
+(** The value at `path`, seen from `v`.
+
+    A path is keys with dots between them, and [n] is a position in an array, from 0: servers[0].name. A key that has more than
+    letters of ASCII, digits, - and _ goes in quotes: hosts.'a.example'.port. A key that is no text, such as 8080 or true, is named
+    as the file writes it. The empty path is `v` itself.
+
+    Missing if there is nothing at that path, also below a null. WrongType if it goes through a value that has no parts, or asks a
+    map for a position or an array for a key. InvalidPath if it is not written correctly. `item` changes only on Ok. *)
+PROCEDURE Get*(v: Value; path: STRING; VAR item: Value): INTEGER;
+VAR p: Parser; found: Value; status, index: INTEGER; name: BYTES; valid: BOOLEAN;
+BEGIN
+  p.src := Encoded(path); found := v; valid := TRUE; status := Ok;
+  IF Kind(v) = None THEN status := Missing END;
+  WHILE valid & (p.at < LEN(p.src)) DO
+    valid := NextStep(p, name, index);
+    IF valid & (status = Ok) THEN
+      IF index < 0 THEN status := Enter(found, Map, name, 0) ELSE status := Enter(found, Array, name, index) END
+    END
+  END;
+  IF ~valid THEN status := InvalidPath ELSIF status = Ok THEN item := found END
+RETURN status
+END Get;
+
+PROCEDURE GetKind(v: Value; path: STRING; kind: INTEGER; VAR item: Value): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Get(v, path, item);
+  IF (status = Ok) & (Kind(item) # kind) THEN status := WrongType END
+RETURN status
+END GetKind;
+
+(*! Does the setting have a default? Put it into `value` before the call: Missing leaves it there. But check for WrongType and tell
+    the user, for then the setting is there and wrong. *)
+(** The integer at `path`. 1.0 is a float and so a WrongType. The statuses are those of `Get`, WrongType for another kind, and
+    Overflow for an integer that does not fit in 64 bits: `GetSource` gives its digits. `value` changes only on Ok. *)
+PROCEDURE GetInt*(v: Value; path: STRING; VAR value: INTEGER): INTEGER;
+VAR item: Value; status: INTEGER;
+BEGIN
+  status := GetKind(v, path, Integer, item);
+  IF status = Ok THEN IF IsBig(item) THEN status := Overflow ELSE value := NumberOf(item) END END
+RETURN status
+END GetInt;
+
+(* The text of a scalar as the file has it. *)
+PROCEDURE SourceOf(v: Value): BYTES;
+VAR g: Gather; start: INTEGER;
+BEGIN start := Field(v, v.at, FirstAt); PutPart(g, v.text, start, start + Field(v, v.at, CountAt))
+RETURN Gathered(g)
+END SourceOf;
+
+(* The nearest REAL to an integer beyond 64 bits: decimal, 0o or 0x. *)
+PROCEDURE BigReal(v: Value; VAR value: REAL): BOOLEAN;
+VAR bits, i, n, more, digit, base: INTEGER; source: BYTES; x: REAL;
+BEGIN
+  source := SourceOf(v);
+  IF IsDecimal(source) THEN x := SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, FloatOf(source)))
+  ELSE
+    (* The first 60 bits or so. If any bit after them is set, the last one is
+       too, and FLT rounds as it would for all of them. *)
+    base := 8; IF source[1] = ORD("x") THEN base := 16 END;
+    n := 0; more := 0; bits := 0;
+    FOR i := 2 TO LEN(source) - 1 DO
+      digit := DigitOf(source[i], base);
+      IF n < 100000000000000H THEN n := base * n + digit ELSE INC(more); IF digit # 0 THEN bits := 1 END END
+    END;
+    IF ~ODD(n) THEN INC(n, bits) END;
+    x := FLT(n); i := 0; WHILE (i < more) & (x - x = 0.0) DO x := x * FLT(base); INC(i) END
+  END;
+  IF x - x = 0.0 THEN value := x END
+RETURN x - x = 0.0
+END BigReal;
+
+(** The number at `path`, a float or an integer of any size, as the nearest REAL. Overflow for a number beyond the largest REAL,
+    such as 1e999. Infinity comes only from .inf, which the file has to say. A number that is too small is 0. `value` changes only
+    on Ok. *)
+PROCEDURE GetReal*(v: Value; path: STRING; VAR value: REAL): INTEGER;
+VAR item: Value; status: INTEGER; x: REAL;
+BEGIN
+  status := Get(v, path, item);
+  IF status = Ok THEN
+    IF Kind(item) = Float THEN
+      x := SYSTEM.VAL(REAL, SYSTEM.VAL(UINT64, NumberOf(item)));
+      IF (x = x) & (x - x # 0.0) & IsFloat(SourceOf(item)) THEN status := Overflow ELSE value := x END
+    ELSIF Kind(item) # Integer THEN status := WrongType
+    ELSIF ~IsBig(item) THEN value := FLT(NumberOf(item))
+    ELSIF ~BigReal(item, value) THEN status := Overflow END
+  END
+RETURN status
+END GetReal;
+
+(** The boolean at `path`, which the file writes as true or false. yes, no, on and off are texts in YAML 1.2. `value` changes only
+    on Ok. *)
+PROCEDURE GetBool*(v: Value; path: STRING; VAR value: BOOLEAN): INTEGER;
+VAR item: Value; status: INTEGER;
+BEGIN
+  status := GetKind(v, path, Boolean, item);
+  IF status = Ok THEN value := NumberOf(item) = 1 END
+RETURN status
+END GetBool;
+
+(** The text at `path`, without its quotes and escapes. WrongType for 1.10 without quotes: that is a number, and `GetSource` gives
+    it as the file has it. `value` changes only on Ok. *)
+PROCEDURE GetText*(v: Value; path: STRING; VAR value: STRING): INTEGER;
+VAR item: Value; status: INTEGER;
+BEGIN
+  status := GetKind(v, path, String, item);
+  IF status = Ok THEN value := Decoded(item.text, Field(item, item.at, FirstAt), Field(item, item.at, CountAt)) END
+RETURN status
+END GetText;
+
+(** The value at `path` as the file has it, for any kind but a map and an array: 0x1F, 1.10, or ~ for a null. A text is as from
+    `GetText`. `value` changes only on Ok. *)
+PROCEDURE GetSource*(v: Value; path: STRING; VAR value: STRING): INTEGER;
+VAR item: Value; status: INTEGER;
+BEGIN
+  status := Get(v, path, item);
+  IF status = Ok THEN
+    IF Kind(item) <= Array THEN status := WrongType
+    ELSE value := Decoded(item.text, Field(item, item.at, FirstAt), Field(item, item.at, CountAt)) END
+  END
+RETURN status
+END GetSource;
+
+(* ---- What to tell the user ---- *)
+
+(* A text with a colon and something other than a blank after it. It may have been meant as a key and its value. *)
+PROCEDURE LacksSpace(v: Value): BOOLEAN;
+VAR i, last: INTEGER; found: BOOLEAN;
+BEGIN
+  i := Field(v, v.at, FirstAt); last := i + Field(v, v.at, CountAt) - 1; found := FALSE;
+  WHILE ~found & (i < last) DO found := (v.text[i] = ORD(":")) & (v.text[i + 1] > 32); INC(i) END
+RETURN found
+END LacksSpace;
+
+(* The value at `path`, or the last one on the way there, which then has no such parts: wanted is Map or Array. FALSE if the path is wrong. *)
+PROCEDURE Reach(v: Value; path: STRING; VAR last: Value; VAR wanted: INTEGER): BOOLEAN;
+VAR p: Parser; name: BYTES; index, status: INTEGER; valid: BOOLEAN;
+BEGIN
+  p.src := Encoded(path); last := v; wanted := None; valid := TRUE; status := Ok;
+  WHILE valid & (p.at < LEN(p.src)) DO
+    valid := NextStep(p, name, index);
+    IF valid & (status = Ok) THEN
+      IF index < 0 THEN wanted := Map ELSE wanted := Array END;
+      status := Enter(last, wanted, name, index); IF status = Ok THEN wanted := None END
+    END
+  END
+RETURN valid
+END Reach;
+
+(*! Did `GetInt` or one of its sisters give WrongType? Print this. It names the line, and it finds the port:80 that has no space. *)
+(** One sentence for the user about a `status` that `GetInt`, `GetText`, `Get`, `SetInt` or another call with a path gave for this
+    `v` and `path`. For WrongType it names the value that is wrong, with its place: "line 3, column 3: server.port is a string, which
+    is not the type that is wanted here", or "line 1, column 1: server is a string, not a map" if the path goes through it. A value
+    that a program has made has no place. For every other status it is the path and what `Describe` says. The sentence can name keys,
+    but never a part of a value, since that could be a secret, and it can go into a log. *)
+PROCEDURE ExplainPath*(v: Value; path: STRING; status: INTEGER): STRING;
+VAR s, name: STRING; last: Value; wanted, i: INTEGER;
+BEGIN
+  IF (status = WrongType) & (Kind(v) # None) & Reach(v, path, last, wanted) THEN
+    IF Line(last) > 0 THEN s := "line " + Strings.FromInt(Line(last)) + ", column " + Strings.FromInt(Column(last)) + ": " END;
+    name := Short(Path(last)); IF name = "" THEN name := "the document" END;
+    s := s + (name + " is " + KindName(Kind(last)));
+    IF wanted = None THEN s := s + ", which is not the type that is wanted here"
+    ELSE
+      s := s + (", not " + KindName(wanted));
+      IF (wanted = Map) & (Kind(last) = String) & LacksSpace(last) THEN s := s + "; is a space missing after a colon in it?" END
+    END
+  ELSE
+    name := Short(path); FOR i := 0 TO LEN(name) - 1 DO IF IsUnsafe(ORD(name[i])) THEN s := s + "?" ELSE s := s + STR(name[i]) END END;
+    IF s # "" THEN s := s + ": " END;
+    IF (status = Missing) & (Kind(v) = None) THEN s := s + "nothing was read into this value" ELSE s := s + Describe(status) END
+  END
+RETURN s
+END ExplainPath;
+
+(* ---- With a default ---- *)
+
+(*! Would you want to know that a user wrote port: "80"? The Or calls hide that. Use `GetInt` and its sisters, and look at the
+    status: Missing is a setting that is not there, and everything else a mistake to tell about. *)
+(*! Does the path come from outside the program? Take `GetInt` and its sisters, which give InvalidPath for a wrong one. *)
+(** The integer at `path`, or `default` if there is nothing at that path, or a value of another kind, or an integer that does not
+    fit in 64 bits. A path that is not written correctly is a mistake in the program and stops it, because the default would look
+    like missing data. `Get` says how a path is written. *)
+PROCEDURE IntOr*(v: Value; path: STRING; default: INTEGER): INTEGER;
+VAR x, status: INTEGER;
+BEGIN
+  x := default; status := GetInt(v, path, x);
+  ASSERT(status # InvalidPath)   (* a path is written as server.port or servers[0].'a.example', see Quote *)
+RETURN x
+END IntOr;
+
+(** The number at `path`, a float or an integer, or `default` if there is nothing at that path, or a value that is no number, or one
+    beyond the largest REAL, such as 1e999. A path that is not written correctly stops the program, as with `IntOr`. *)
+PROCEDURE RealOr*(v: Value; path: STRING; default: REAL): REAL;
+VAR x: REAL; status: INTEGER;
+BEGIN
+  x := default; status := GetReal(v, path, x);
+  ASSERT(status # InvalidPath)   (* a path is written as server.port or servers[0].'a.example', see Quote *)
+RETURN x
+END RealOr;
+
+(** The boolean at `path`, or `default` if there is nothing at that path or a value of another kind, also the text "true". A path
+    that is not written correctly stops the program, as with `IntOr`. *)
+PROCEDURE BoolOr*(v: Value; path: STRING; default: BOOLEAN): BOOLEAN;
+VAR x: BOOLEAN; status: INTEGER;
+BEGIN
+  x := default; status := GetBool(v, path, x);
+  ASSERT(status # InvalidPath)   (* a path is written as server.port or servers[0].'a.example', see Quote *)
+RETURN x
+END BoolOr;
+
+(*! Which of the two texts is the path? The first. Exchanged, the call compiles, and gives the path back or stops the program. *)
+(** The text at `path`, or `default` if there is nothing at that path or a value of another kind, also a number. A path that is not
+    written correctly stops the program, as with `IntOr`. *)
+PROCEDURE TextOr*(v: Value; path, default: STRING): STRING;
+VAR x: STRING; status: INTEGER;
+BEGIN
+  x := default; status := GetText(v, path, x);
+  ASSERT(status # InvalidPath)   (* a path is written as server.port or servers[0].'a.example', see Quote *)
+RETURN x
+END TextOr;
+END YAML.

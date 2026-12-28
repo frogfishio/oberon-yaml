@@ -1,0 +1,212 @@
+MODULE YAML;
+(* Changing a document. A Value never changes in place, so another variable
+   that holds it keeps what it has: each change makes the nodes of the document
+   again. *)
+IMPORT Strings := Text, SYSTEM;
+
+CONST Long = 64;        (* Longer texts that several aliases share stay shared. *)   (* LIMITS.md#blocks-for-copying *)
+
+PROCEDURE StartTree(VAR p: Parser);
+BEGIN
+  p.limits.bytes := MaxBytes; p.limits.depth := MaxDepth; p.limits.entries := MaxEntries; p.limits.text := MaxBytes
+END StartTree;
+
+(* The bytes that two neighbouring fields of a node name. *)
+PROCEDURE Thawed(VAR p: Parser; v: Value; at, field: INTEGER): Chunk;
+VAR key: Chunk; start, count: INTEGER; b: Branch; c: Chunk;
+BEGIN
+  start := Field(v, at, field); count := Field(v, at, field + 4); b := NIL; key := NIL;
+  IF count > Long THEN
+    key := NewText(p, 0); KeepField(p, start, 4); KeepField(p, count, 4);   (* LIMITS.md#layout-of-a-node *)
+    b := Find(p.handles, key)
+  END;
+  IF b # NIL THEN c := b.chunk
+  ELSE
+    c := Stored(p, v.text, start, count, 0);
+    IF count > Long THEN AddBranch(p, p.handles, key, NIL, NIL, 0); b := Find(p.handles, key); IF b # NIL THEN b.chunk := c END END
+  END
+RETURN c
+END Thawed;
+
+(* Make n the value at that place, with all that is in it. Without places its
+   lines are 0. *)
+PROCEDURE Thaw(VAR p: Parser; v: Value; places: BOOLEAN; n: Node);
+VAR i, at: INTEGER; item: Value; child: Node;
+BEGIN
+  n.kind := Kind(v); n.big := IsBig(v); n.number := NumberOf(v); n.line := 0; n.column := 0;
+  IF places THEN n.line := Line(v); n.column := Column(v) END;
+  IF n.kind > Array THEN n.text := Thawed(p, v, v.at, FirstAt)
+  ELSE
+    i := 0;
+    WHILE (p.status = Ok) & Next(v, i, item) DO
+      child := New(p, n, 0);
+      IF child # NIL THEN
+        Attach(n, child); at := item.at;
+        IF n.kind = Map THEN
+          child.key := Thawed(p, v, at, KeyAt); child.keyKind := Field(v, at, KindAt) DIV KeyKind;
+          AddBranch(p, n.names, child.key, NIL, child, 0)
+        END;
+        Thaw(p, item, places, child)
+      END
+    END
+  END
+END Thaw;
+
+(* The child of n that a step leads to. NIL if there is none. *)
+PROCEDURE Child(VAR p: Parser; n: Node; name: BYTES; index: INTEGER): Node;
+VAR child: Node; b: Branch;
+BEGIN
+  IF index < 0 THEN b := Find(n.names, Stored(p, name, 0, LEN(name), 0)); child := NIL; IF b # NIL THEN child := b.node END
+  ELSE child := n.first; WHILE (child # NIL) & (index > 0) DO child := child.next; DEC(index) END END
+RETURN child
+END Child;
+
+(* A new last child that is a Null, for a key or a position. *)
+PROCEDURE Extend(VAR p: Parser; n: Node; name: BYTES; index: INTEGER): Node;
+VAR child: Node;
+BEGIN
+  child := New(p, n, 0);
+  IF child # NIL THEN
+    child.kind := Null; Attach(n, child);
+    IF index < 0 THEN
+      child.key := NewChunk(p, name, 0); child.keyKind := String;
+      AddBranch(p, n.names, child.key, NIL, child, 0)
+    END
+  END
+RETURN child
+END Extend;
+
+PROCEDURE Detach(VAR p: Parser; n: Node);
+VAR parent, child, before: Node;
+BEGIN
+  parent := n.parent; before := NIL; child := parent.first; parent.names := NIL; DEC(parent.count);
+  WHILE child # NIL DO
+    IF child = n THEN
+      IF before = NIL THEN parent.first := n.next ELSE before.next := n.next END
+    ELSE
+      before := child;
+      IF child.key # NIL THEN AddBranch(p, parent.names, child.key, NIL, child, 0) END
+    END;
+    child := child.next
+  END;
+  parent.last := before
+END Detach;
+
+(* Find the node of the path, and make what is missing unless remove. *)
+PROCEDURE Follow(VAR p, steps: Parser; remove: BOOLEAN; VAR n: Node): INTEGER;
+VAR status, index, kind: INTEGER; name: BYTES; child: Node; valid: BOOLEAN;
+BEGIN
+  status := Ok; steps.at := 0;
+  WHILE (status = Ok) & (steps.at < LEN(steps.src)) DO
+    valid := NextStep(steps, name, index); ASSERT(valid); kind := Array; IF index < 0 THEN kind := Map END;
+    IF (n.kind = Null) & ~remove THEN n.kind := kind; n.text := NIL END;
+    IF n.kind = Null THEN status := Missing
+    ELSIF n.kind # kind THEN status := WrongType
+    ELSE
+      child := Child(p, n, name, index);
+      IF p.status # Ok THEN status := p.status
+      ELSIF (child = NIL) & (remove OR (index > n.count)) THEN status := Missing
+      ELSIF child = NIL THEN child := Extend(p, n, name, index); IF child = NIL THEN status := p.status END END;
+      n := child
+    END
+  END
+RETURN status
+END Follow;
+
+PROCEDURE IsPath(VAR steps: Parser): BOOLEAN;
+VAR name: BYTES; index: INTEGER; valid: BOOLEAN;
+BEGIN valid := TRUE; WHILE valid & (steps.at < LEN(steps.src)) DO valid := NextStep(steps, name, index) END
+RETURN valid
+END IsPath;
+
+PROCEDURE Change(VAR doc: Value; path: STRING; item: Value; remove: BOOLEAN): INTEGER;
+VAR p, steps: Parser; n: Node; v: Value; status: INTEGER;
+BEGIN
+  steps.src := Encoded(path); status := Ok;
+  IF ~IsPath(steps) THEN status := InvalidPath
+  ELSIF (LEN(doc.nodes) + LEN(item.nodes)) DIV NodeSize + LEN(steps.src) > MaxEntries THEN status := TooLarge
+  ELSE
+    StartTree(p); p.root := New(p, NIL, 0);
+    IF p.root # NIL THEN IF Kind(doc) = None THEN p.root.kind := Null ELSE Thaw(p, doc, TRUE, p.root) END END;
+    status := p.status; n := p.root;
+    IF status = Ok THEN status := Follow(p, steps, remove, n) END;
+    IF status = Ok THEN
+      IF remove THEN Detach(p, n)
+      ELSE
+        n.first := NIL; n.last := NIL; n.count := 0; n.names := NIL; n.text := NIL;
+        p.handles := NIL;                      (* They are of the text of doc. *)
+        Thaw(p, item, FALSE, n)
+      END;
+      status := p.status
+    END;
+    IF status = Ok THEN
+      Freeze(p.root, v);
+      IF LEN(v.text) <= 2 * MaxBytes THEN doc := v ELSE status := TooLarge END   (* LIMITS.md#one-gibibyte *)
+    END;
+    Release(p)
+  END
+RETURN status
+END Change;
+
+(* ---- The calls ---- *)
+
+(*! Do you change more than a few values of a large document? Each call copies it, so a Builder makes many changes faster. *)
+(** Put a value at `path`: in place of the one that is there, or as a new key after the others, or at the end of an array with the
+    position that `Count` gives. Maps and arrays that the path needs are made, also in place of a null. A `doc` that nothing was
+    read into becomes a new document.
+
+    Missing for a position beyond the end. WrongType if the path goes through a value that has no parts. InvalidState for an `item`
+    that nothing was read into. TooLarge beyond MaxDepth or MaxEntries, or if the keys and texts would have more than twice
+    MaxBytes. `doc` changes only on Ok, and other variables that hold it keep what they have. *)
+PROCEDURE Set*(VAR doc: Value; path: STRING; item: Value): INTEGER;
+VAR status: INTEGER;
+BEGIN IF Kind(item) = None THEN status := InvalidState ELSE status := Change(doc, path, item, FALSE) END
+RETURN status
+END Set;
+
+PROCEDURE SetScalarAt(VAR doc: Value; path: STRING; kind, number: INTEGER; source: STRING): INTEGER;
+VAR p: Parser; item: Value; status: INTEGER;
+BEGIN
+  StartTree(p); p.root := New(p, NIL, 0);
+  IF p.root # NIL THEN p.root.kind := kind; p.root.number := number; p.root.text := NewChunk(p, Encoded(source), 0) END;
+  status := p.status; IF status = Ok THEN Freeze(p.root, item) END;
+  Release(p);
+  IF status = Ok THEN status := Change(doc, path, item, FALSE) END
+RETURN status
+END SetScalarAt;
+
+(** Put a null at `path`. The rest is as with `Set`. *)
+PROCEDURE SetNull*(VAR doc: Value; path: STRING): INTEGER;
+RETURN SetScalarAt(doc, path, Null, 0, "null")
+END SetNull;
+
+(** Put true or false at `path`. The rest is as with `Set`. *)
+PROCEDURE SetBool*(VAR doc: Value; path: STRING; x: BOOLEAN): INTEGER;
+RETURN SetScalarAt(doc, path, Boolean, ORD(x), Strings.FromBool(x))
+END SetBool;
+
+(** Put a whole number at `path`. The rest is as with `Set`. *)
+PROCEDURE SetInt*(VAR doc: Value; path: STRING; x: INTEGER): INTEGER;
+RETURN SetScalarAt(doc, path, Integer, x, Strings.FromInt(x))
+END SetInt;
+
+(** Put a float at `path`, in the shortest form that reads back as the same REAL. The rest is as with `Set`. *)
+PROCEDURE SetReal*(VAR doc: Value; path: STRING; x: REAL): INTEGER;
+RETURN SetScalarAt(doc, path, Float, SYSTEM.VAL(INTEGER, SYSTEM.VAL(UINT64, x)), RealText(x))
+END SetReal;
+
+(** Put a text at `path`. The rest is as with `Set`. *)
+PROCEDURE SetText*(VAR doc: Value; path: STRING; x: STRING): INTEGER;
+RETURN SetScalarAt(doc, path, String, 0, x)
+END SetText;
+
+(** Take the value at `path` away, with its key. The empty path empties `doc`. Missing if there is nothing at that path. `doc`
+    changes only on Ok. *)
+PROCEDURE Remove*(VAR doc: Value; path: STRING): INTEGER;
+VAR item, empty: Value; status: INTEGER;
+BEGIN
+  IF LEN(path) = 0 THEN IF Kind(doc) = None THEN status := Missing ELSE doc := empty; status := Ok END
+  ELSE status := Change(doc, path, item, TRUE) END
+RETURN status
+END Remove;
+END YAML.

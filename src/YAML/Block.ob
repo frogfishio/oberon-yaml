@@ -1,0 +1,129 @@
+MODULE YAML;
+(* One value in block style. What it is shows only at its first token, and often
+   not before the end of that: a text is a key if a colon follows it. *)
+
+(* Point to the likely mistake where a line should have a key and a colon. The
+   colon of http:// is none. *)
+PROCEDURE ExplainKey(VAR p: Parser; start, end: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  i := start;
+  WHILE (i < end) & ~((p.src[i] = ORD(":")) & (i + 1 < end) & (p.src[i + 1] # ORD("/")) & ~IsGap(p.src[i + 1])) & ~IsBreak(p.src[i]) DO INC(i) END;
+  IF (i < end) & (p.src[i] = ORD(":")) THEN Fail(p, Syntax, ColonSpace, i)
+  ELSIF p.src[start] = ORD("-") THEN Fail(p, Syntax, DashSpace, start)
+  ELSIF p.src[start] = ORD("?") THEN Fail(p, Syntax, WantQuestionSpace, start) END
+END ExplainKey;
+
+(* After a value: a colon here means that it should have been a key. *)
+PROCEDURE ValueEnds(VAR p: Parser; start, indent: INTEGER; quoted, plain: BOOLEAN);
+VAR at: INTEGER;
+BEGIN
+  at := p.at;
+  IF (p.status = Ok) & (Peek(p, Blanks(p)) = ORD(":")) THEN
+    INC(p.at, Blanks(p));
+    IF ~AtColon(p, FALSE) THEN Fail(p, Syntax, ColonSpace, p.at)
+    ELSE
+      IF plain THEN
+        ExplainKey(p, start, at);
+        IF (indent < 0) & (p.lineStart > start) THEN
+          at := start; WHILE ~IsBreak(p.src[at]) DO INC(at) END;
+          WHILE IsWhite(p.src[at - 1]) DO DEC(at) END;
+          Fail(p, Syntax, WantColon, at)
+        ELSIF indent >= 0 THEN
+          Locate(p, start); p.low := p.line; Fail(p, Syntax, TextGoesOn, p.lineStart + SpacesAt(p, p.lineStart - p.at))
+        END
+      END;
+      Fail(p, Syntax, KeyLines, p.at)
+    END
+  END;
+  IF quoted THEN FinishLine(p, AfterQuote) ELSE FinishLine(p, WantLineEnd) END
+END ValueEnds;
+
+(* n is the value whose parent stands in column indent, or -1 at the top. It
+   starts after an indicator of the parent, on that line or further down. If
+   nothing there belongs to it, it is empty. Afterwards the next token is the
+   first of its line, or the document has ended.
+   list: a list may stand in the column of the parent itself. [201]
+   compact: a list or a map may start on the line of the indicator. [185] *)
+PROCEDURE ReadBlockNode(VAR p: Parser; n: Node; indent: INTEGER; list, compact: BOOLEAN);
+VAR outer, inner: Props;                  (* From the lines before, and from the current line. *)
+    start, line, column, at: INTEGER;     (* Where the value starts on the current line. *)
+    may, tabbed, done, json: BOOLEAN;     (* may: a list or a map can start there. *)
+    name, text: Chunk;
+
+  PROCEDURE IsKey(): BOOLEAN;
+  VAR ahead: INTEGER;
+  BEGIN ahead := Blanks(p)
+  RETURN (p.status = Ok) & (p.lineStart = line) & (Peek(p, ahead) = ORD(":")) & IsGap(Peek(p, ahead + 1))
+  END IsKey;
+
+  (* The value is a map, and its first key starts at start. *)
+  PROCEDURE ReadMap;
+  BEGIN
+    p.at := start;
+    IF may THEN Open(p, n, Map, outer); ReadBlockMap(p, n, column)
+    ELSIF tabbed THEN Fail(p, Syntax, Tab, start - 1)
+    ELSE Fail(p, Syntax, NestedMap, start) END
+  END ReadMap;
+
+  PROCEDURE ReadList;
+  BEGIN
+    IF HasProps(inner) THEN Fail(p, Syntax, ListAfterProps, p.at)
+    ELSIF may THEN Open(p, n, Array, outer); ReadBlockList(p, n, column, indent)
+    ELSIF tabbed THEN Fail(p, Syntax, Tab, start - 1)
+    ELSE Fail(p, Syntax, NestedList, start) END
+  END ReadList;
+
+  (* Something in the line of this value belongs to it. *)
+  PROCEDURE Belongs(): BOOLEAN;
+  RETURN ~p.ended & (~p.fresh OR (p.indent > indent) OR list & (p.indent = indent) & ~p.tab & AtSign(p, "-"))
+  END Belongs;
+
+BEGIN
+  done := FALSE;
+  WHILE ~done & (p.status = Ok) DO
+    Skip(p);
+    IF (p.fresh OR p.ended) & HasProps(inner) THEN
+      Merge(p, inner, outer);
+      (* An alias further down may already mean this value. *)
+      IF outer.anchor # NIL THEN n.open := TRUE; Register(p, outer.anchor, n, outer.anchorAt) END
+    END;
+    IF p.status # Ok THEN done := TRUE
+    ELSIF ~Belongs() THEN
+      IF ~p.ended & p.tab THEN Fail(p, Syntax, Tab, p.lineStart + p.indent) END;
+      SetScalar(p, n, text, TRUE, outer, n.start); done := TRUE
+    ELSE
+      IF ~HasProps(inner) THEN
+        start := p.at; line := p.lineStart; column := start - line; tabbed := p.tab; may := (p.fresh OR compact) & ~tabbed
+      END;
+      IF AtProperty(p) THEN ReadProperty(p, FALSE, inner)
+      ELSE
+        done := TRUE; IF n.key = NIL THEN Place(p, n, start) ELSE n.start := start END;
+        IF AtSign(p, "-") THEN ReadList
+        ELSIF AtSign(p, "?") & ~HasProps(inner) OR AtColon(p, FALSE) THEN ReadMap
+        ELSIF (Peek(p, 0) = ORD("|")) OR (Peek(p, 0) = ORD(">")) THEN
+          Merge(p, inner, outer); at := p.at; ReadBlock(p, indent, text); SetScalar(p, n, text, FALSE, outer, at); Skip(p)
+        ELSIF Peek(p, 0) = ORD("*") THEN
+          at := p.at; p.fresh := FALSE; ReadName(p, name);
+          IF IsKey() THEN ReadMap
+          ELSE
+            IF HasProps(inner) OR HasProps(outer) THEN Fail(p, Syntax, AliasProps, at) END;
+            IF p.status = Ok THEN Expand(p, name, n, at); ValueEnds(p, at, indent, FALSE, FALSE) END
+          END
+        ELSIF (Peek(p, 0) = ORD("[")) OR (Peek(p, 0) = ORD("{")) THEN
+          at := p.at; Merge(p, inner, outer);
+          IF Peek(p, 0) = ORD("[") THEN Open(p, n, Array, outer) ELSE Open(p, n, Map, outer) END;
+          IF p.status = Ok THEN ReadFlow(p, n, indent + 1) END;
+          IF IsKey() THEN Fail(p, Unsupported, ComplexKey, at) END;
+          ValueEnds(p, at, indent, FALSE, FALSE)
+        ELSE
+          at := p.at; ReadScalar(p, indent + 1, FALSE, text, json);
+          IF IsKey() THEN ReadMap
+          ELSE Merge(p, inner, outer); SetScalar(p, n, text, ~json, outer, at); ValueEnds(p, at, indent, json, ~json) END
+        END
+      END
+    END
+  END;
+  Merged(p, n); Complete(n)
+END ReadBlockNode;
+END YAML.
