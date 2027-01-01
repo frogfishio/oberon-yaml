@@ -29,3 +29,11 @@ IF code = Y.Ready THEN Process(item, scratch) END
 - [ ] Feed nested mappings and sequences with every CRLF split, a quoted colon, comments and final dedent without a newline. Verify 32 levels accepted and 33 refused before mutation. Exercise one-byte reads.
 - [ ] Reject `a: &x [1]` and `b: *x` in the default profile. Check explicit custom tags, a tab-indented line and wrong dedent. Assert bounded memory even on repeated alias syntax. Run the same vectors on both builds.
 - [ ] Defer flow collections, multiline scalar folding and chomping, schema inference, directives, multi-document streams and round-trip comments. Keep production dependencies at stdlib only.
+
+## 024 · yaml · deployment loader
+
+Load a deployment file with bounded aliases and depth.
+
+Use Reset and Next on a deployment mapping containing replicas set to 2. Validate at the caller’s depth limit and one level beyond, treating 32 as an example only. Keep the default alias allowance zero. A repeated alias must produce Unsupported before expansion and leave the last deployment active. Catch charging depth only on mappings by nesting sequences too.
+
+**Oberon Patterns.** Assess live prefix with this consumer. Use caller-selected limits for growth and separate portable fixture checks from provider and platform checks.
